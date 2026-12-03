@@ -1,14 +1,20 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 
-// 只加载一次；容器里通常直接用真实环境变量
-for (const file of [".env.local", ".env"]) {
-  const p = resolve(process.cwd(), file);
-  if (existsSync(p)) {
-    try {
-      process.loadEnvFile(p);
-    } catch {
-      /* 忽略损坏的 env 文件 */
+export const isTestRuntime = Boolean(
+  process.env.NODE_TEST_CONTEXT || process.execArgv.includes("--test"),
+);
+
+// 只加载一次；容器里通常直接用真实环境变量；测试运行期默认不加载本地 .env，防止凭据与磁盘 DB 路径泄漏
+if (!isTestRuntime || process.env.LOAD_ENV_IN_TEST === "1") {
+  for (const file of [".env.local", ".env"]) {
+    const p = resolve(process.cwd(), file);
+    if (existsSync(p)) {
+      try {
+        process.loadEnvFile(p);
+      } catch {
+        /* 忽略损坏的 env 文件 */
+      }
     }
   }
 }

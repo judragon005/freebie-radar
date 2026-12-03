@@ -1,0 +1,16 @@
+#!/usr/bin/env sh
+set -e
+
+branch="$(git symbolic-ref --short HEAD 2>/dev/null || true)"
+if [ "$branch" = "main" ]; then
+  echo "[pre-commit] Blocked: direct commits on 'main' are forbidden. Keep 'main' mirroring upstream/main and commit on 'dev' or a feature branch." >&2
+  exit 1
+fi
+
+if [ -f "./node_modules/typescript/bin/tsc" ]; then
+  node ./node_modules/typescript/bin/tsc --noEmit
+else
+  npx tsc --noEmit
+fi
+
+node --test tests/fork-drift-guard.test.ts

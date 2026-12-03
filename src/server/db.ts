@@ -1,7 +1,8 @@
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import { config } from "./config.ts";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { config, isTestRuntime } from "./config.ts";
 
 let db: DatabaseSync | null = null;
 let dbGeneration = 0;
@@ -559,9 +560,23 @@ export function dbPath(): string {
   return p === ":memory:" ? p : resolve(process.cwd(), p);
 }
 
+function isInsideTmpDir(targetPath: string): boolean {
+  const base = resolve(tmpdir());
+  const rel = relative(
+    process.platform === "win32" ? base.toLowerCase() : base,
+    process.platform === "win32" ? targetPath.toLowerCase() : targetPath,
+  );
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
 export function getDb(): DatabaseSync {
   if (db) return db;
   const path = dbPath();
+  if (isTestRuntime && path !== ":memory:" && process.env.ALLOW_DISK_DB_TEST !== "1" && !isInsideTmpDir(path)) {
+    throw new Error(
+      `[test-isolation] Refusing to open workspace SQLite database "${path}" during tests. Set process.env.DATABASE_PATH = ":memory:" before importing src/server/db.ts.`,
+    );
+  }
   if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
   db = new DatabaseSync(path);
   dbGeneration += 1;

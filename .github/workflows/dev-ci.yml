@@ -1,0 +1,56 @@
+name: Dev CI (Fork Guard)
+
+on:
+  push:
+    branches: [dev]
+  pull_request:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Unit tests & Fork Drift Guard
+        run: pnpm test
+
+      - name: Assert zero disk DB pollution
+        run: |
+          if [ -e data/radar.db ]; then
+            echo "::error::Unit tests created or touched data/radar.db"
+            exit 1
+          fi
+
+      - name: Build web
+        run: npx vite build
+
+      - name: Build docs
+        run: pnpm docs:build
+
+      - name: i18n check (advisory)
+        continue-on-error: true
+        run: pnpm i18n:check

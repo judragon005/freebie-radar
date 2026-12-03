@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
-import { closeDb, migrate } from "../src/server/db.ts";
-import {
+
+process.env.DATABASE_PATH = ":memory:";
+
+const { closeDb, migrate } = await import("../src/server/db.ts");
+const {
   combineScore,
   freshnessScore,
   obtainScore,
   penaltyFactor,
   proofScore,
   qualityScore,
-} from "../src/server/enrich/score.ts";
+} = await import("../src/server/enrich/score.ts");
 
 migrate();
 

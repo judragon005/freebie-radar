@@ -14,7 +14,7 @@
 
 ## Context Pointers (Load Only When Relevant)
 
-- **Domain vocabulary & architectural decisions** (before naming concepts, writing specs, or changing architecture): read `GLOSSARY.md` and relevant `docs/adr/0001..0007`. Rules in `docs/agents/domain.md`.
+- **Domain vocabulary & architectural decisions** (before naming concepts, writing specs, or changing architecture): read `GLOSSARY.md` and relevant `docs/adr/0001..0008`. Rules in `docs/agents/domain.md`.
 - **Codebase seams, God-Files, verified P0/P1 defects, test gaps & upstream doc drift** (before refactoring, fixing security/isolation bugs, or adding tests): read `docs/agents/codebase-map.md`.
 - **GitHub Issues, native dependencies & `/wayfinder` operations** (before creating, claiming, or linking issues): read `docs/agents/issue-tracker.md`.
 - **Issue triage labels** (canonical 5-label mapping): read `docs/agents/triage-labels.md`.
