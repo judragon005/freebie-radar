@@ -1,15 +1,12 @@
 import { getAiSettings, reviewItems, type AiVerdict } from "./ai-settings.ts";
 import { normalizeAiTags } from "./ai-settings.ts";
 import { dedupeKeptItemsWithAi } from "./ai-dedup.ts";
-import { demoteEditorialGoods, demoteOfflineCategory, enforceFreebieEvidence, FREEBIE_ONLY_SOURCES, isCategory, resolveKind, type ContentKind } from "./index.ts";
-import { calibrateScoreByObtain } from "./alias.ts";
+import { isCategory, type ContentKind } from "./index.ts";
+import { finalizeItemClassification } from "./finalize.ts";
 import type { RawItem } from "../collectors/types.ts";
 import { get, run } from "../db.ts";
 import { finishAiJob, recordAiBatch, startAiJob } from "./ai-telemetry.ts";
-import { getSourceHints, applyManualClassification } from "../source-settings.ts";
-import { categoryForSource } from "../../shared/source-classification.ts";
-import { isSharedResource } from "./evidence.ts";
-import { readEvidence, shouldQueueForReview } from "./classify.ts";
+import { getSourceHints, getManualClassification } from "../source-settings.ts";
 import { extractPrice } from "./pricing.ts";
 
 const VALID_OBTAIN = new Set(["free", "conditional", "lottery", "trial", "promo", "paid"]);
@@ -83,10 +80,6 @@ export type AppliedVerdict = {
 function applyVerdictToItem(itemId: number, verdict: AiVerdict): AppliedVerdict | null {
   const nextCategory = isCategory(verdict.category) ? verdict.category : null;
   const nextObtain = verdict.obtain && VALID_OBTAIN.has(verdict.obtain) ? verdict.obtain : null;
-  const nextQuality =
-    typeof verdict.quality === "number" && Number.isFinite(verdict.quality)
-      ? Math.min(5, Math.max(1, Math.round(verdict.quality)))
-      : null;
   try {
     const cur = get<{
       score: number;
@@ -111,88 +104,33 @@ function applyVerdictToItem(itemId: number, verdict: AiVerdict): AppliedVerdict 
     );
     if (!cur) return null;
     const priceInfo = extractPrice(cur.title, cur.summary);
+    const codes = parseCodes(cur.codes);
     const hints = getSourceHints(cur.source_id);
-    const rawCategory = categoryForSource(cur.source_id, isSharedResource(cur.title, cur.summary ?? "", cur.content ?? "", cur.url) ? "pan" : nextCategory ?? cur.category ?? null, hints);
-    const effectiveObtain = nextObtain ?? cur?.obtain ?? null;
-    const autoKind = resolveKind(verdict.kind, verdict.keep, {
-      title: cur?.title ?? "",
-      summary: cur?.summary ?? "",
-      sourceId: cur?.source_id,
-      category: rawCategory,
-      obtain: effectiveObtain,
-      isFree: priceInfo.isFree,
-      price: priceInfo.price,
-      freebieOnlySource: Boolean(cur?.source_id && FREEBIE_ONLY_SOURCES.has(cur.source_id)),
-      kindHint: hints.kindHint,
-      guardEnabled: hints.guardEnabled,
-    });
-    // 白嫖证据校验：抽奖 → lottery，明确标价 → deal
-    const evidenced = enforceFreebieEvidence(autoKind, effectiveObtain, cur?.title ?? "", rawCategory, {
-      summary: cur?.summary ?? "",
-      price: priceInfo.price,
-      isFree: priceInfo.isFree,
-      codes: parseCodes(cur?.codes),
-      sourceId: cur?.source_id,
-    });
-    const finalKind = evidenced.kind;
-    const finalObtain = evidenced.obtain === undefined ? effectiveObtain : evidenced.obtain;
-    const finalCategoryHint = evidenced.category ?? rawCategory;
-    // 资讯/水帖不许落进实物福利：AI 标错时统一降级到兜底分类
-    const autoCategory = categoryForSource(cur.source_id, demoteEditorialGoods(
-      demoteOfflineCategory(
-        finalCategoryHint,
-        finalKind,
-        cur?.title ?? "",
-        cur?.summary ?? "",
-      ),
-      finalKind,
-      { title: cur?.title ?? "", summary: cur?.summary ?? "", obtain: finalObtain, price: cur?.price ?? null },
-    ), hints);
-    const { kind: effectiveKind, category: effectiveCategory } = applyManualClassification(itemId, autoCategory, finalKind);
-    const effectiveKeep = finalKind === "noise" ? false : verdict.keep;
-    // AI 说是福利、证据里却没有任何可领取对象（领取动作/赠送/兑换码/权益/项目）时不上公开站：
-    // 这正是「讨论帖判 freebie」那批幻觉的特征。进 review 等人工看一眼，不直接丢也不直接发。
-    // 已有人工分类的条目以人工为准，不进队列。
-    const evidence = readEvidence({
+    const finalized = finalizeItemClassification({
       title: cur.title,
       summary: cur.summary ?? "",
+      content: cur.content ?? "",
       url: cur.url,
       sourceId: cur.source_id,
-      category: effectiveCategory,
-      obtain: finalObtain,
-      isFree: priceInfo.isFree,
+      publishedAt: cur.published_at ?? null,
       price: priceInfo.price,
-      codeCount: parseCodes(cur.codes).length,
+      isFree: priceInfo.isFree,
+      codes,
+      hints,
+      proposedCategory: nextCategory ?? cur.category,
+      fallbackCategory: "other",
+      proposedKind: verdict.kind,
+      proposedObtain: nextObtain ?? cur.obtain ?? null,
+      aiKeep: verdict.keep,
+      aiQuality: verdict.quality ?? null,
+      aiPayload: { ...verdict },
+      evaluateReview: true,
+      currentStatus: cur.status,
+      manualOverride: getManualClassification(itemId),
+      baseScore: cur.base_score ?? cur.score,
     });
-    const hasManualOverride = Boolean(get("SELECT 1 FROM item_classification_overrides WHERE item_id = ?", itemId));
-    const needsReview = shouldQueueForReview({
-      keep: effectiveKeep,
-      kind: effectiveKind,
-      status: cur.status,
-      hasManualOverride,
-      evidence,
-    });
-    let nextStatus = cur.status;
-    if (cur.status === "active" && needsReview) nextStatus = "review";
-    else if (cur.status === "review" && !needsReview) nextStatus = effectiveKeep ? "active" : "ignored";
+    const effectiveKeep = Boolean(finalized.aiKeep);
     const keep = effectiveKeep ? 1 : 0;
-    const nextScore = cur
-      ? calibrateScoreByObtain(
-          cur.base_score ?? cur.score,
-          finalObtain,
-          effectiveKeep,
-          nextQuality,
-          effectiveKind,
-          {
-            title: cur.title,
-            summary: cur.summary ?? "",
-            publishedAt: cur.published_at ?? null,
-            sourceId: cur.source_id,
-codes: parseCodes(cur.codes),
-            price: priceInfo.price,
-          },
-        )
-      : 0;
     // AI 语义标签放前面，历史关键词标签保留在后，去重后最多 8 个
     let curTags: string[] = [];
     try {
@@ -216,26 +154,26 @@ codes: parseCodes(cur.codes),
               status = ?,
               ai_reviewed_at = ?
         WHERE id = ?`,
-      JSON.stringify({ ...verdict, keep: effectiveKeep, kind: finalKind, category: autoCategory, obtain: finalObtain }),
+      finalized.aiJson,
       keep,
-      effectiveKind,
-      nextQuality,
-      finalObtain,
-      effectiveCategory,
-      nextScore,
+      finalized.kind,
+      finalized.aiQuality,
+      finalized.obtain,
+      finalized.category,
+      finalized.score,
       priceInfo.price,
       priceInfo.isFree ? 1 : 0,
       mergedTags,
-      nextStatus,
+      finalized.status,
       new Date().toISOString(),
       itemId,
     );
     return {
       aiKeep: effectiveKeep,
-      kind: effectiveKind,
-      category: effectiveCategory,
-      obtain: finalObtain,
-      score: nextScore,
+      kind: finalized.kind,
+      category: finalized.category,
+      obtain: finalized.obtain,
+      score: finalized.score,
       reason: typeof verdict.reason === "string" && verdict.reason.trim() ? verdict.reason.trim() : null,
     };
   } catch {

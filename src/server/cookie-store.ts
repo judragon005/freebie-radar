@@ -60,6 +60,8 @@ export const SITE_BY_SOURCE: Record<string, CookieSiteKey> = {
   "xhs-search": "xhs",
   "xiaoheihe-search": "xiaoheihe",
   "nga-deals": "nga",
+  "nga-carpool": "nga",
+  "nga-trade": "nga",
   "weibo-freebies": "weibo",
 };
 

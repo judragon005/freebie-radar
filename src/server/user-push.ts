@@ -4,9 +4,13 @@ import { decryptSecret, encryptSecret, maskBotToken } from "./crypto.ts";
 import { detectTelegramChatIds, sendTelegramWith, type DetectedChat } from "./telegram.ts";
 import {
   DEFAULT_SETTINGS,
+  canEnterBatch,
+  checkPushFilter,
+  decide,
   getPushSettings,
   itemBlock,
   isQuietNow,
+  matchPushRoute,
   parseAiMeta,
   passesPushFilters,
   planInstant,
@@ -17,8 +21,6 @@ import {
 } from "./push.ts";
 import { isBlocked, type BlockRule } from "./enrich/blocklist.ts";
 import { TitleDeduper, type DedupeEntry } from "./enrich/index.ts";
-import { matchesEntryNoise } from "./enrich/ai.ts";
-import { URGENT, hasValueSignal } from "./enrich/noise.ts";
 import type { FreshItem } from "./collectors/index.ts";
 import { postWebhook as sendWebhook, validateWebhookUrl } from "./webhook.ts";
 
@@ -328,58 +330,13 @@ export function enabledUserPushCount(): number {
 }
 
 /* ------------------------------------------------------------------ *
- * 单用户判定（与全局 decide 同口径，但用个人设置与个人规则）
+ * 单用户订阅词匹配（路由与决策直接复用 push.ts 导出纯函数）
  * ------------------------------------------------------------------ */
-
-type UserDecision = { push: boolean; reason: string; urgent: boolean; route: PushRoute | null };
 
 function matchUserSubscriptions(item: { title: string; summary?: string | null }, keywords: string[]): string[] {
   if (!keywords.length) return [];
   const text = (item.title + " " + (item.summary ?? "")).toLowerCase();
   return keywords.filter((k) => text.includes(k.toLowerCase()));
-}
-
-function matchRoute(item: FreshItem & { sourceId: string }, routes: PushRoute[]): PushRoute | null {
-  const enabled = routes.filter((r) => r.enabled);
-  if (!enabled.length) return null;
-  const hay = (item.title + " " + (item.summary ?? "")).toLowerCase();
-  for (const r of enabled) {
-    if (r.kinds.length && !r.kinds.includes(item.kind ?? "freebie")) continue;
-    if (r.categories.length && !r.categories.includes(item.category ?? "")) continue;
-    if (r.obtainModes.length && !r.obtainModes.includes(item.obtain ?? "free")) continue;
-    if (r.keywords.length && !r.keywords.some((kw) => hay.includes(kw.toLowerCase()))) continue;
-    if (item.score < r.minScore) continue;
-    return r;
-  }
-  return null;
-}
-
-function decideForUser(item: FreshItem, s: PushSettings, subHits: string[], route: PushRoute | null): UserDecision {
-  if (matchesEntryNoise(item.title)) return { push: false, reason: "", urgent: false, route };
-  if (s.aiFallbackMode !== "ignore_ai" && (item.aiKeep === false || item.kind === "noise")) {
-    return { push: false, reason: "", urgent: false, route };
-  }
-  const routeTag = route ? `[${route.name}] ` : "";
-  if (route && !route.instant) return { push: false, reason: "", urgent: false, route };
-  if (s.prioritizeSubscribed && subHits.length > 0) {
-    return { push: true, reason: routeTag + "订阅命中：" + subHits.join("/"), urgent: true, route };
-  }
-  if (s.instantOnCodes && item.codes.length > 0) return { push: true, reason: routeTag + "含兑换码", urgent: true, route };
-  if (s.instantOnUrgent && URGENT.test(item.title) && item.score >= 40) {
-    return { push: true, reason: routeTag + "限量/限时", urgent: true, route };
-  }
-  const gate = route ? Math.max(s.instantScore, route.minScore) : s.instantScore;
-  if (item.score >= gate) return { push: true, reason: routeTag + "高分 " + Math.round(item.score), urgent: false, route };
-  return { push: false, reason: "", urgent: false, route };
-}
-
-function canBatchForUser(item: FreshItem, s: PushSettings, d: UserDecision): boolean {
-  if (matchesEntryNoise(item.title)) return false;
-  if (s.aiFallbackMode !== "ignore_ai" && (item.aiKeep === false || item.kind === "noise")) return false;
-  const hasSignal = item.aiKeep === true || hasValueSignal(item.title, item.kind);
-  if (!hasSignal && !d.push) return false;
-  const gate = d.route ? d.route.minScore : s.batchScore;
-  return item.score >= gate || d.push;
 }
 
 /* ------------------------------------------------------------------ *
@@ -483,16 +440,16 @@ async function dispatchForUser(user: ActiveUser, sourceId: string, fresh: FreshI
   for (const it of candidates) {
     if (deduper?.isDuplicate(it)) continue;
     const subHits = matchUserSubscriptions(it, subKeywords);
-    const route = hasRoutes ? matchRoute({ ...it, sourceId }, s.routes) : null;
+    const route = hasRoutes ? matchPushRoute(it, s.routes) : null;
     if (hasRoutes && !route) continue;
-    const d = decideForUser(it, s, subHits, route);
+    const d = decide(it, s, subHits, route);
     if (d.push && !quiet) {
       instant.push({ it, reason: d.reason, subHits, route });
       deduper?.markSeen(it);
       continue;
     }
     if (quiet && s.quietAction === "drop") continue;
-    if (canBatchForUser(it, s, d)) {
+    if (s.batchIntervalMin > 0 && canEnterBatch(it, s, d)) {
       batched.push({ it, reason: d.reason || (route ? `[${route.name}] ` : "") + "达到攒批高分", subHits, route });
       deduper?.markSeen(it);
     }
@@ -511,8 +468,10 @@ async function dispatchForUser(user: ActiveUser, sourceId: string, fresh: FreshI
   const plan = planInstant(instant.length, s, used);
   const picked = instant.slice(0, plan.send);
   const overflow = instant.slice(plan.send);
-  for (const o of overflow) {
-    recordDelivery(user.userId, o.it.id, "queued", null, o.reason, o.route?.name ?? null);
+  if (s.batchIntervalMin > 0) {
+    for (const o of overflow) {
+      recordDelivery(user.userId, o.it.id, "queued", null, o.reason, o.route?.name ?? null);
+    }
   }
 
   let sent = 0;
@@ -655,7 +614,7 @@ async function flushOneUser(user: ActiveUser, force: boolean): Promise<number> {
     };
     if (!passesPushFilters({ ...item, sourceId: r.source_id }, s)) continue;
     const subHits = matchUserSubscriptions(item, subKeywords);
-    const route = hasRoutes ? matchRoute({ ...item, sourceId: r.source_id }, s.routes) : null;
+    const route = hasRoutes ? matchPushRoute(item, s.routes) : null;
     if (hasRoutes && !route) continue;
     picked.push({ row: r, item, subHits, route, reason: q.reason ?? "攒批汇总" });
   }
@@ -946,7 +905,21 @@ export function previewUserPush(userId: number, limit = 6): {
        ) ORDER BY COALESCE(published_at, first_seen_at) DESC LIMIT 180`,
     userId,
   );
-  const rejectedBy: Record<string, number> = {};
+  const rejectedBy: Record<string, number> = {
+    hidden: 0,
+    blocked: 0,
+    duplicate: 0,
+    stale: 0,
+    source: 0,
+    lang: 0,
+    kind: 0,
+    category: 0,
+    price: 0,
+    ai: 0,
+    obtain: 0,
+    route: 0,
+    lowScore: 0,
+  };
   const instant: string[] = [];
   const batch: string[] = [];
   let matched = 0;
@@ -990,7 +963,7 @@ export function previewUserPush(userId: number, limit = 6): {
       summary: r.summary,
       canonicalId: r.canonical_id,
     };
-    const reason = checkReason({ ...item, sourceId: r.source_id }, s);
+    const reason = checkPushFilter({ ...item, sourceId: r.source_id }, s);
     if (reason) {
       rejectedBy[reason] = (rejectedBy[reason] ?? 0) + 1;
       continue;
@@ -999,15 +972,20 @@ export function previewUserPush(userId: number, limit = 6): {
       rejectedBy.duplicate = (rejectedBy.duplicate ?? 0) + 1;
       continue;
     }
-    deduper?.markSeen({ title: item.title, canonicalId: item.canonicalId ?? null });
     matched += 1;
     const subHits = matchUserSubscriptions(item, subKeywords);
-    const route = hasRoutes ? matchRoute({ ...item, sourceId: r.source_id }, s.routes) : null;
+    const route = hasRoutes ? matchPushRoute(item, s.routes) : null;
     if (hasRoutes && !route) { rejectedBy.route = (rejectedBy.route ?? 0) + 1; continue; }
-    const d = decideForUser(item, s, subHits, route);
+    const d = decide(item, s, subHits, route);
+    const batchable = s.batchIntervalMin > 0 && canEnterBatch(item, s, d);
+    if (!d.push && !batchable) {
+      rejectedBy.lowScore = (rejectedBy.lowScore ?? 0) + 1;
+      continue;
+    }
+    deduper?.markSeen({ title: item.title, canonicalId: item.canonicalId ?? null });
     const line = `[${sourceLabel(r.source_id)}] ${r.title.slice(0, 60)} · ${Math.round(r.score)} 分`;
     if (d.push) instant.push(line);
-    else if (canBatchForUser(item, s, d)) batch.push(line);
+    else batch.push(line);
   }
   const used = sentLastHour(userId);
   const plan = planInstant(instant.length, s, used);
@@ -1029,15 +1007,6 @@ export function previewUserPush(userId: number, limit = 6): {
     usedThisHour: used,
     caps: { maxPerInstant: s.maxPerInstant, maxPerHour: s.maxPerHour, maxPerBatch: s.maxPerBatch, batchIntervalMin: s.batchIntervalMin, budget: Math.max(0, s.maxPerHour - used) },
   };
-}
-
-function checkReason(item: FreshItem & { sourceId: string }, s: PushSettings): string | null {
-  if (!passesPushFilters(item, s)) {
-    // 复用全局判定后做一次「为什么」的粗分类，够前端展示即可
-    if (!s.enabled) return "disabled";
-    return "filtered";
-  }
-  return null;
 }
 
 export type { DetectedChat };

@@ -631,9 +631,9 @@ export function isQuietNow(s = getPushSettings(), at = new Date()): boolean {
  * 候选筛选
  * ------------------------------------------------------------------ */
 
-type Decision = { push: boolean; reason: string; urgent: boolean; route?: PushRoute | null };
+export type Decision = { push: boolean; reason: string; urgent: boolean; route?: PushRoute | null };
 
-function decide(item: FreshItem, s: PushSettings, subHits: string[], route: PushRoute | null = null): Decision {
+export function decide(item: FreshItem, s: PushSettings, subHits: string[], route: PushRoute | null = null): Decision {
   if (matchesEntryNoise(item.title)) return { push: false, reason: "", urgent: false, route };
   if (s.aiFallbackMode !== "ignore_ai" && (item.aiKeep === false || item.kind === "noise")) {
     return { push: false, reason: "", urgent: false, route };
@@ -654,7 +654,7 @@ function decide(item: FreshItem, s: PushSettings, subHits: string[], route: Push
   return { push: false, reason: "", urgent: false, route };
 }
 
-function canEnterBatch(item: FreshItem, s: PushSettings, d: Decision): boolean {
+export function canEnterBatch(item: FreshItem, s: PushSettings, d: Decision): boolean {
   if (matchesEntryNoise(item.title)) return false;
   if (s.aiFallbackMode !== "ignore_ai" && (item.aiKeep === false || item.kind === "noise")) return false;
   // 已通过 AI 验真或命中白嫖/特价/开源任一频道价值信号即可进攒批，不再被纯中文 DEAL_HINT 卡死
@@ -719,6 +719,15 @@ let schedulerStarted = false;
 
 export function queueSize(): number {
   return queue.length;
+}
+
+export function resetPushQueueForTests(): void {
+  queue = [];
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  schedulerStarted = false;
 }
 
 function enqueue(entries: QueueItem[]): void {

@@ -79,12 +79,17 @@ export function linkCanonicalCluster(itemId: number, targetId: number): number {
   const rootId = Math.min(rootTarget, rootSelf);
   tx(() => {
     run(
-      "UPDATE items SET canonical_id = ? WHERE id IN (?, ?, ?) OR canonical_id IN (?, ?)",
+      "UPDATE items SET canonical_id = ? WHERE id IN (?, ?, ?, ?, ?) OR canonical_id IN (?, ?, ?, ?, ?)",
       rootId,
       rootId,
       itemId,
       targetId,
+      rootSelf,
+      rootTarget,
+      rootId,
       itemId,
+      targetId,
+      rootSelf,
       rootTarget,
     );
   });

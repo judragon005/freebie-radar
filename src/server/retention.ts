@@ -124,6 +124,26 @@ export function runCleanup(s?: RetentionSettings, dryRun = false): CleanupReport
       sql: "DELETE FROM digests WHERE created_at < ?",
       params: [iso(cfg.digestDays)],
     },
+    {
+      label: "采集记录",
+      sql: "DELETE FROM runs WHERE status != 'running' AND started_at < ?",
+      params: [iso(cfg.pushLogDays)],
+    },
+    {
+      label: "个人推送日志",
+      sql: "DELETE FROM user_push_logs WHERE created_at < ?",
+      params: [iso(cfg.pushLogDays)],
+    },
+    {
+      label: "个人投递记录",
+      sql: "DELETE FROM user_push_deliveries WHERE status != 'queued' AND COALESCE(sent_at, queued_at) < ?",
+      params: [iso(Math.max(cfg.pushLogDays, 2))],
+    },
+    {
+      label: "外部检索缓存",
+      sql: "DELETE FROM external_cache WHERE fetched_at < ?",
+      params: [iso(1)],
+    },
   ];
 
   for (const p of plans) {
