@@ -1112,6 +1112,9 @@ test("VPS Cookie 托管：支持 Header/JSON 解析、脱敏查询及触发 xhs-
   const addr = mockSrv.address();
   const port = typeof addr === "object" && addr ? addr.port : 0;
 
+  const { config } = await import("../src/server/config.ts");
+  const prevRunnerUrl = config.cookieRunnerUrl;
+  (config as { cookieRunnerUrl: string }).cookieRunnerUrl = `http://127.0.0.1:${port}`;
   try {
     const patchRes = await app.request("/api/cookies", {
       method: "PATCH",
@@ -1165,6 +1168,7 @@ test("VPS Cookie 托管：支持 Header/JSON 解析、脱敏查询及触发 xhs-
     assert.equal(expJson.ok, false);
     assert.match(expJson.error, /Cookie 已失效/);
   } finally {
+    (config as { cookieRunnerUrl: string }).cookieRunnerUrl = prevRunnerUrl;
     mockSrv.close();
   }
 });

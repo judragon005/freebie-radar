@@ -11,6 +11,8 @@ import { guessObtain } from "./enrich/obtain.ts";
 import { applyChannelQuery } from "../shared/channel-query.ts";
 import { TitleDeduper } from "./enrich/dedup.ts";
 import { aiEnabled, config, pushEnabled } from "./config.ts";
+import { cookieRunnerEgressPolicy, EgressGuardError, validateEgressUrl } from "./egress-guard.ts";
+import { createHttp } from "./http.ts";
 import { getCookieSettings, toPublicCookieStatus, updateCookieSettings, type CookieSiteKey } from "./cookie-store.ts";
 import { identityOf, loadUserStates, registerAuthRoutes, resolveIdentity, userByRssToken } from "./auth.ts";
 import {
@@ -1132,6 +1134,11 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const name = (body?.name ?? "").trim();
     const url = (body?.url ?? "").trim();
     if (!name || !/^https?:\/\//i.test(url)) return c.json({ error: "名称与合法的 http(s) RSS 地址必填" }, 400);
+    try {
+      validateEgressUrl(url);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
     const hintErr = checkSourceHints(body?.kindHint, body?.categoryHint, body?.fixedCategory);
     if (hintErr) return c.json({ error: hintErr }, 400);
     const id = addCustomRssSource({
@@ -1200,6 +1207,16 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
           if (!/^https?:\/\//i.test(url)) {
             return c.json({ error: "RSS 订阅地址必须是合法的 http(s):// URL" }, 400);
           }
+          if (!BUILTIN_SOURCE_IDS.has(id)) {
+            if ((f as { via?: unknown })?.via === "flaresolverr") {
+              return c.json({ error: "自定义 RSS 源不允许通过 FlareSolverr 绕过出口安全检查" }, 400);
+            }
+            try {
+              validateEgressUrl(url);
+            } catch (err) {
+              return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+            }
+          }
           const feedHintErr = checkSourceHints(
             (f as { kindHint?: unknown })?.kindHint,
             (f as { categoryHint?: unknown })?.categoryHint,
@@ -1265,14 +1282,26 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
 
   app.post("/api/cookies/test-runner", async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as { runnerUrl?: string };
-    const url = (body.runnerUrl ?? getCookieSettings().runnerUrl).replace(/\/+$/, "");
+    const url = (body.runnerUrl ?? getCookieSettings().runnerUrl).trim().replace(/\/+$/, "");
     if (!url) return c.json({ ok: false, error: "未配置执行器地址" }, 400);
     try {
-      const res = await fetch(`${url}/health`, { signal: AbortSignal.timeout(4000) });
-      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; busy?: boolean; chrome?: boolean };
-      return c.json({ ok: res.ok && Boolean(data.ok), ...data });
+      const policy = cookieRunnerEgressPolicy();
+      const parsedRunner = validateEgressUrl(url, policy).url;
+      if (parsedRunner.search) throw new EgressGuardError("Cookie 执行器地址不允许携带查询参数");
+      const runnerHttp = createHttp({
+        timeoutMs: 4000,
+        gapMs: 0,
+        egressGuard: policy,
+      });
+      const res = await runnerHttp.raw(`${url}/health`, { timeoutMs: 4000 });
+      const data = (() => {
+        try { return JSON.parse(res.body) as { ok?: boolean; busy?: boolean; chrome?: boolean }; }
+        catch { return {} as { ok?: boolean; busy?: boolean; chrome?: boolean }; }
+      })();
+      return c.json({ ok: res.status >= 200 && res.status < 300 && Boolean(data.ok), ...data });
     } catch (err) {
-      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+      const status = err instanceof EgressGuardError ? 400 : 200;
+      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, status);
     }
   });
 
@@ -2282,11 +2311,16 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       if (text) {
         payload = JSON.parse(text);
       } else {
-        const target = new URL(url);
-        if (target.protocol !== "https:" && target.protocol !== "http:") throw new Error("url 必须是 http(s)");
-        const res = await fetch(target.toString(), { signal: AbortSignal.timeout(15_000) });
-        if (!res.ok) throw new Error(`拉取失败：HTTP ${res.status}`);
-        payload = JSON.parse(await res.text());
+        validateEgressUrl(url);
+        const importHttp = createHttp({
+          proxy: config.httpsProxy || config.httpProxy,
+          timeoutMs: 15_000,
+          gapMs: 0,
+          egressGuard: true,
+        });
+        const res = await importHttp.raw(url, { timeoutMs: 15_000 });
+        if (res.status < 200 || res.status >= 300) throw new Error(`拉取失败：HTTP ${res.status}`);
+        payload = JSON.parse(res.body);
       }
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);

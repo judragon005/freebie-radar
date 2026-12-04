@@ -1,4 +1,4 @@
-import { pickStr, safeUrl, type ExternalHit, type ExternalProvider } from "./types.ts";
+import { pickStr, safeHitUrl, safeOutboundUrl, type ExternalHit, type ExternalProvider } from "./types.ts";
 
 /**
  * PanSou（github.com/fish2018/pansou）—— 网盘 / 磁力资源聚合。
@@ -52,8 +52,10 @@ export const pansouProvider: ExternalProvider = {
     config: { baseUrl: "", perType: 6 },
   },
   async search(ctx) {
-    const baseUrl = pickStr(ctx.config.baseUrl).replace(/\/+$/, "");
-    if (!baseUrl) throw new Error("未配置 PanSou 地址（管理区 → 外部检索源 → 编辑）");
+    const rawBaseUrl = pickStr(ctx.config.baseUrl).replace(/\/+$/, "");
+    if (!rawBaseUrl) throw new Error("未配置 PanSou 地址（管理区 → 外部检索源 → 编辑）");
+    const baseUrl = safeOutboundUrl(rawBaseUrl);
+    if (!baseUrl) throw new Error("PanSou 地址必须是 http(s)");
     const perType = Math.min(Math.max(Number(ctx.config.perType ?? 6) || 6, 1), 20);
     const token = pickStr(ctx.config.token);
 
@@ -84,7 +86,7 @@ export const pansouProvider: ExternalProvider = {
         .sort((a, b) => timeOf(b.datetime) - timeOf(a.datetime))
         .slice(0, perType);
       for (const link of links) {
-        const url = safeUrl(link.url);
+        const url = safeHitUrl(link.url);
         const title = pickStr(link.note, 200).replace(/^(资源名称|标题)[:：]\s*/, "");
         if (!url || !title) continue;
         const source = pickStr(link.source, 60);
@@ -93,7 +95,7 @@ export const pansouProvider: ExternalProvider = {
           title,
           url,
           summary: TYPE_LABEL[type] ?? type,
-          imageUrl: safeUrl(images[0]) || null,
+          imageUrl: safeOutboundUrl(images[0]) || null,
           publishedAt: timeOf(link.datetime) ? String(link.datetime) : null,
           extractCode: pickStr(link.password, 20) || null,
           tags: source ? [source] : [],

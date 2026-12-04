@@ -1,4 +1,4 @@
-import { pickStr, safeUrl, type ExternalHit, type ExternalProvider } from "./types.ts";
+import { pickStr, safeHitUrl, safeOutboundUrl, type ExternalHit, type ExternalProvider } from "./types.ts";
 
 /**
  * SearXNG（github.com/searxng/searxng）—— 通用网页元搜索兜底。
@@ -30,9 +30,11 @@ async function tryBase(
   baseUrl: string,
   categories: string,
 ): Promise<ExternalHit[]> {
+  const safeBase = safeOutboundUrl(baseUrl);
+  if (!safeBase) throw new Error("SearXNG 实例地址必须是 http(s)");
   const params = new URLSearchParams({ q: ctx.query, format: "json" });
   if (categories) params.set("categories", categories);
-  const res = await ctx.http.raw(`${baseUrl}/search?${params.toString()}`, {
+  const res = await ctx.http.raw(`${safeBase}/search?${params.toString()}`, {
     headers: { accept: "application/json" },
     timeoutMs: ctx.timeoutMs,
     signal: ctx.signal,
@@ -54,7 +56,7 @@ async function tryBase(
   for (const raw of body.results) {
     if (out.length >= ctx.limit) break;
     const item = raw as SxResult;
-    const url = safeUrl(item.url);
+    const url = safeHitUrl(item.url);
     const title = pickStr(item.title, 200);
     if (!url || !title || seen.has(url)) continue;
     seen.add(url);
@@ -63,7 +65,7 @@ async function tryBase(
       title,
       url,
       summary: pickStr(item.content, 160) || null,
-      imageUrl: safeUrl(item.thumbnail) || safeUrl(item.img_src) || null,
+      imageUrl: safeOutboundUrl(item.thumbnail) || safeOutboundUrl(item.img_src) || null,
       tags: engine ? [engine] : [],
       provider: "searxng",
       providerLabel: "SearXNG",

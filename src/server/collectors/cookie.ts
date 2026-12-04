@@ -1,6 +1,8 @@
 import { config } from "../config.ts";
 import { all } from "../db.ts";
 import { BASE_SITE_KEYWORDS, getCookieSettings, siteKeyOfSource, type CookieSiteKey } from "../cookie-store.ts";
+import { cookieRunnerEgressPolicy, EgressGuardError, validateEgressUrl } from "../egress-guard.ts";
+import { createHttp } from "../http.ts";
 import type { Collector, RawItem } from "./types.ts";
 
 function keywordsForSite(site: CookieSiteKey, maxKeywords = 4): string[] {
@@ -65,7 +67,15 @@ export const cookieIngestCollector: Collector = {
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (config.ingestToken) headers.authorization = `Bearer ${config.ingestToken}`;
 
-    const res = await fetch(`${runnerUrl}/collect`, {
+    const policy = cookieRunnerEgressPolicy();
+    const parsedRunner = validateEgressUrl(runnerUrl, policy).url;
+    if (parsedRunner.search) throw new EgressGuardError("Cookie 执行器地址不允许携带查询参数");
+    const runnerHttp = createHttp({
+      timeoutMs: 240_000,
+      gapMs: 0,
+      egressGuard: policy,
+    });
+    const res = await runnerHttp.raw(`${runnerUrl}/collect`, {
       method: "POST",
       headers,
       body: JSON.stringify({
@@ -74,11 +84,13 @@ export const cookieIngestCollector: Collector = {
         keywords,
         proxy: site === "xhs" && settings.xhsProxy ? settings.xhsProxy : "",
       }),
-      signal: AbortSignal.timeout(240_000),
+      timeoutMs: 240_000,
     });
 
-    const data = (await res.json().catch(() => ({}))) as RunnerResponse;
-    if (!res.ok || !data.ok) {
+    const data = (() => {
+      try { return JSON.parse(res.body) as RunnerResponse; } catch { return {} as RunnerResponse; }
+    })();
+    if (res.status < 200 || res.status >= 300 || !data.ok) {
       const msg = data.error || `Cookie 执行器异常 (HTTP ${res.status})`;
       throw new Error(data.needLogin ? `Cookie 已失效，请重新粘贴更新: ${msg}` : msg);
     }
