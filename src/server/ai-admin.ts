@@ -1,13 +1,11 @@
 import { all, get, run } from "./db.ts";
-import { calibrateScoreByObtain } from "./enrich/alias.ts";
-import { demoteEditorialGoods, demoteOfflineCategory, enforceFreebieEvidence, enrichItem, FREEBIE_ONLY_SOURCES, isCategory, resolveKind, type ContentKind } from "./enrich/index.ts";
+import { enrichItem, isCategory } from "./enrich/index.ts";
+import { finalizeItemClassification } from "./enrich/finalize.ts";
 import { guessObtain } from "./enrich/obtain.ts";
 import { isBlocked, loadActiveBlockRules } from "./enrich/blocklist.ts";
 import { extractPrice } from "./enrich/pricing.ts";
 import { aiQueueStats } from "./enrich/ai-queue.ts";
-import { getSourceHints, applyManualClassification, getManualClassification } from "./source-settings.ts";
-import { categoryForSource } from "../shared/source-classification.ts";
-import { isSharedResource } from "./enrich/evidence.ts";
+import { getSourceHints, getManualClassification } from "./source-settings.ts";
 import { finishAiJob, getAiTelemetry, recordAiBatch, startAiJob } from "./enrich/ai-telemetry.ts";
 import { aiDedupDegradation, aiDedupStats, dedupeKeptItemsWithAi } from "./enrich/ai-dedup.ts";
 import {
@@ -15,6 +13,7 @@ import {
   DEFAULT_PROMPT,
   feedbackStats,
   getAiSettings,
+  normalizeAiTags,
   publicAiSettings,
   reviewItems,
   saveAiSettings,
@@ -24,8 +23,9 @@ import {
 
 function updateAi(
   id: number,
-  ai: string,
+  ai: string | null,
   keep: number,
+  baseScore: number,
   score: number,
   category: string | null,
   obtain: string | null,
@@ -33,11 +33,14 @@ function updateAi(
   quality: number | null,
   price: number | null,
   isFree: boolean,
+  tags: string,
+  status: string,
 ): void {
   run(
-    "UPDATE items SET ai = ?, ai_keep = ?, score = ?, category = ?, obtain = ?, kind = ?, ai_quality = COALESCE(?, ai_quality), ai_reviewed_at = ?, price = ?, is_free = ? WHERE id = ?",
+    "UPDATE items SET ai = ?, ai_keep = ?, base_score = ?, score = ?, category = ?, obtain = ?, kind = ?, ai_quality = COALESCE(?, ai_quality), ai_reviewed_at = ?, price = ?, is_free = ?, tags = ?, status = ? WHERE id = ?",
     ai,
     keep,
+    baseScore,
     score,
     category,
     obtain,
@@ -46,6 +49,8 @@ function updateAi(
     new Date().toISOString(),
     price,
     isFree ? 1 : 0,
+    tags,
+    status,
     id,
   );
 }
@@ -160,11 +165,14 @@ export async function backfillAi(
     content: string | null;
     url: string;
     score: number;
+    base_score: number | null;
     category: string | null;
+    tags: string | null;
+    status: string;
     published_at: string | null;
     expires_at: string | null;
   }>(
-    `SELECT id, source_id, external_id, title, summary, content, url, score, category, published_at, expires_at
+    `SELECT id, source_id, external_id, title, summary, content, url, score, base_score, category, tags, status, published_at, expires_at
      FROM items WHERE status = 'active' ${whereExtra}
      ORDER BY COALESCE(published_at, first_seen_at) DESC LIMIT ?`,
     scanLimit,
@@ -248,8 +256,6 @@ let rejected = 0;
         const v = map.get(i);
         if (!v) continue;
         reviewed += 1;
-if (!v.keep) rejected += 1;
-        else keptIds.push(row.id);
         const obtain = v.obtain ?? guessObtain(row.title, row.summary ?? "");
         const priceInfo = extractPrice(row.title, row.summary);
         const hints = getSourceHints(row.source_id);
@@ -260,67 +266,66 @@ if (!v.keep) rejected += 1;
             url: row.url,
             title: row.title,
             summary: row.summary ?? "",
+            content: row.content,
             publishedAt: row.published_at,
             expiresAt: row.expires_at,
           },
           row.source_id,
           hints,
         );
-        const baseScore = baseEnriched ? baseEnriched.score : row.score;
-        const category = categoryForSource(row.source_id, isSharedResource(row.title, row.summary ?? "", row.content ?? "", row.url) ? "pan" : isCategory(v.category) ? v.category : row.category, hints);
-        const quality =
-          typeof v.quality === "number" && Number.isFinite(v.quality)
-            ? Math.min(5, Math.max(1, Math.round(v.quality)))
-            : null;
-        let kind = resolveKind(v.kind, v.keep, {
+        const baseScore = baseEnriched ? baseEnriched.baseScore : (row.base_score ?? row.score);
+        const effectivePrice = baseEnriched ? baseEnriched.price : priceInfo.price;
+        const effectiveIsFree = baseEnriched ? baseEnriched.isFree : priceInfo.isFree;
+        const finalized = finalizeItemClassification({
           title: row.title,
           summary: row.summary ?? "",
+          content: row.content ?? "",
+          url: row.url,
           sourceId: row.source_id,
-          category,
-          obtain,
-          isFree: baseEnriched?.isFree ?? false,
-          price: baseEnriched?.price ?? null,
-          freebieOnlySource: FREEBIE_ONLY_SOURCES.has(row.source_id),
-          kindHint: hints.kindHint,
-          guardEnabled: hints.guardEnabled,
-        });
-        // 白嫖证据校验：抽奖 → lottery，明确标价 → deal
-        const evidenced = enforceFreebieEvidence(kind, obtain, row.title, category, {
-          summary: row.summary ?? "",
-          price: baseEnriched?.price ?? null,
-          isFree: baseEnriched?.isFree ?? false,
-          codes: baseEnriched?.codes,
-          sourceId: row.source_id,
-        });
-        kind = evidenced.kind;
-        const finalObtain = evidenced.obtain === undefined ? obtain : evidenced.obtain;
-        const categoryHint = evidenced.category ?? category;
-        // 资讯/水帖不许落进实物福利
-        let finalCategory = demoteEditorialGoods(
-          demoteOfflineCategory(
-            categoryHint,
-            kind,
-            row.title,
-            row.summary ?? "",
-            baseEnriched?.category ?? null,
-          ),
-          kind,
-          { title: row.title, summary: row.summary ?? "", obtain: finalObtain, price: baseEnriched?.price ?? null },
-        );
-        finalCategory = categoryForSource(row.source_id, finalCategory, hints);
-        const effectiveKeep = kind === "noise" ? false : v.keep;
-        const keep = effectiveKeep ? 1 : 0;
-        const ai = JSON.stringify({ ...v, keep: effectiveKeep, kind, category: finalCategory, obtain: finalObtain });
-        ({ kind, category: finalCategory } = applyManualClassification(row.id, finalCategory, kind));
-        const score = calibrateScoreByObtain(baseScore, finalObtain, effectiveKeep, quality, kind, {
-          title: row.title,
-          summary: row.summary ?? "",
           publishedAt: row.published_at,
-          sourceId: row.source_id,
+          price: effectivePrice,
+          isFree: effectiveIsFree,
           codes: baseEnriched?.codes ?? [],
-          price: baseEnriched?.price ?? null,
+          hints,
+          proposedCategory: isCategory(v.category) ? v.category : row.category,
+          fallbackCategory: baseEnriched?.category ?? row.category,
+          proposedKind: v.kind,
+          proposedObtain: obtain,
+          aiKeep: v.keep,
+          aiQuality: v.quality ?? null,
+          aiPayload: { ...v },
+          evaluateReview: true,
+          currentStatus: row.status,
+          manualOverride: getManualClassification(row.id),
+          baseScore,
         });
-        updateAi(row.id, ai, keep, score, finalCategory, finalObtain, kind, quality, priceInfo.price, priceInfo.isFree);
+        const effectiveKeep = Boolean(finalized.aiKeep);
+        if (!effectiveKeep) rejected += 1;
+        else keptIds.push(row.id);
+        let curTags: string[] = [];
+        try {
+          curTags = JSON.parse(row.tags ?? "[]") as string[];
+        } catch {
+          curTags = [];
+        }
+        const mergedTags = JSON.stringify(
+          [...new Set([...normalizeAiTags(v.tags), ...(Array.isArray(curTags) ? curTags : [])])].slice(0, 8),
+        );
+        updateAi(
+          row.id,
+          finalized.aiJson,
+          effectiveKeep ? 1 : 0,
+          baseScore,
+          finalized.score,
+          finalized.category,
+          finalized.obtain,
+          finalized.kind,
+          finalized.aiQuality,
+          effectivePrice,
+          effectiveIsFree,
+          mergedTags,
+          finalized.status,
+        );
       }
     }
     finishAiJob(jobId, {
@@ -381,8 +386,9 @@ export function reclassifyStoredItems(scope: "other" | "all" = "other", options:
     base_score: number | null;
     price: number | null;
     is_free: number;
+    status: string;
   }>(
-    `SELECT id, source_id, external_id, url, title, summary, SUBSTR(content,1,12000) AS content, category, kind, obtain, ai_keep, ai_quality, ai, score, base_score, price, is_free, published_at, expires_at
+    `SELECT id, source_id, external_id, url, title, summary, SUBSTR(content,1,12000) AS content, category, kind, obtain, ai_keep, ai_quality, ai, score, base_score, price, is_free, status, published_at, expires_at
        FROM items WHERE ${options.itemId ? "1=1" : cond}${options.sourceId ? " AND source_id = ?" : ""}${options.itemId ? " AND id = ?" : ""} ORDER BY id DESC LIMIT 6000`,
     ...(options.sourceId ? [options.sourceId] : []),
     ...(options.itemId ? [options.itemId] : []),
@@ -413,71 +419,61 @@ export function reclassifyStoredItems(scope: "other" | "all" = "other", options:
     // AI 审核给出的分类优先：规则以前只用它算 kind，落库却存了关键词结果，导致 AI 判对的分类被丢掉
     let aiCategory: string | null = null;
     let aiKind: string | null = null;
+    let parsedAiObj: Record<string, unknown> | null = null;
     if (r.ai) {
       try {
-        const parsed = JSON.parse(r.ai) as { category?: unknown; kind?: unknown };
-        if (isCategory(parsed.category)) aiCategory = parsed.category;
-        if (typeof parsed.kind === "string") aiKind = parsed.kind;
+        const parsed: unknown = JSON.parse(r.ai);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          parsedAiObj = parsed as Record<string, unknown>;
+          if (isCategory(parsedAiObj.category)) aiCategory = parsedAiObj.category;
+          if (typeof parsedAiObj.kind === "string") aiKind = parsedAiObj.kind;
+        }
       } catch {
         aiCategory = null;
       }
     }
     // 已人工/AI 审核过的非 other 条目不随意覆盖其分类，只修复 other / 误判成 news 的 VPS 帖子 / 非权威源的 news
     const catWasLegacyNews = (r.category === "news" || r.category === "headline") && e.category === "vps";
-    let nextCat: string | null =
+    const proposedCat: string | null =
       aiCategory ??
       (!options.forceAutomatic && r.ai_keep !== null && r.category && r.category !== "other" && !catWasLegacyNews ? r.category : e.category);
-    nextCat = categoryForSource(r.source_id, isSharedResource(r.title, r.summary ?? "", r.content ?? "", r.url) ? "pan" : nextCat, hints);
-    let nextKind = options.forceAutomatic ? aiKind ?? e.kind : r.ai_keep === null ? e.kind : (r.kind ?? e.kind);
-    {
-      nextKind = resolveKind(nextKind, r.ai_keep === 1 ? true : r.ai_keep === 0 ? false : null, {
-        title: r.title,
-        summary: r.summary ?? "",
-        sourceId: r.source_id,
-        category: nextCat,
-        obtain: r.obtain,
-        isFree: e.isFree,
-        price: e.price,
-        kindHint: hints.kindHint,
-        guardEnabled: hints.guardEnabled,
-        freebieOnlySource: FREEBIE_ONLY_SOURCES.has(r.source_id),
-      });
-    }
-    let nextObtain: string | null = r.ai_keep === null ? e.obtain : r.obtain ?? e.obtain;
-    // 重整同样要过证据校验，否则抽奖/取消免费会被关键词重新洗成福利；
-    // 资讯分类与无领取证据的价格文，点「修复」时也要能降级。
-    {
-      const evidenced = enforceFreebieEvidence(nextKind as import("../shared/taxonomy.ts").ContentKind, nextObtain, r.title, nextCat, {
-        summary: r.summary ?? "",
-        price: e.price,
-        isFree: e.isFree,
-        codes: e.codes,
-        sourceId: r.source_id,
-      });
-      nextKind = evidenced.kind;
-      const decidedObtain = evidenced.obtain;
-      nextObtain = decidedObtain === undefined ? nextObtain : decidedObtain;
-      nextCat = categoryForSource(r.source_id, evidenced.category ?? nextCat, hints);
-    }
-    // 资讯/水帖不许落进实物福利
-    nextCat = demoteOfflineCategory(nextCat, nextKind, r.title, r.summary ?? "", e.category) as typeof nextCat;
-    ({ category: nextCat, kind: nextKind } = applyManualClassification(r.id, nextCat, nextKind as import("../shared/taxonomy.ts").ContentKind));
-
-// 顺手用新的多维加权口径重算分数（规则内容分存进 base_score，AI 质量分参与合成）
-    const keepBool = r.ai_keep === null ? null : r.ai_keep === 1;
-    const quality =
-      typeof r.ai_quality === "number" && Number.isFinite(r.ai_quality)
-        ? Math.min(5, Math.max(1, Math.round(r.ai_quality)))
-        : null;
-    const nextScore = calibrateScoreByObtain(e.baseScore, nextObtain, keepBool, quality, nextKind, {
-      title: e.title,
-      summary: e.summary ?? "",
-      publishedAt: e.publishedAt ?? null,
+    const proposedKind = options.forceAutomatic ? aiKind ?? e.kind : r.ai_keep === null ? e.kind : (r.kind ?? e.kind);
+    const proposedObtain: string | null = r.ai_keep === null ? e.obtain : r.obtain ?? e.obtain;
+    const manual = getManualClassification(r.id);
+    const finalized = finalizeItemClassification({
+      title: r.title,
+      summary: r.summary ?? "",
+      content: r.content ?? "",
+      url: r.url,
       sourceId: r.source_id,
-      codes: e.codes,
+      publishedAt: e.publishedAt ?? null,
       price: e.price,
+      isFree: e.isFree,
+      codes: e.codes,
+      hints,
+      proposedCategory: proposedCat,
+      fallbackCategory: e.category,
+      proposedKind,
+      proposedObtain,
+      aiKeep: r.ai_keep === null ? null : r.ai_keep === 1,
+      aiQuality: r.ai_quality,
+      aiPayload: parsedAiObj,
+      evaluateReview: false,
+      currentStatus: r.status,
+      manualOverride: manual,
+      baseScore: e.baseScore,
     });
+    const nextCat = finalized.category;
+    const nextKind = finalized.kind;
+    const nextObtain = finalized.obtain;
+    const nextScore = finalized.score;
 
+    const autoAiChanged = Boolean(
+      parsedAiObj &&
+      (finalized.autoCategory !== parsedAiObj.category ||
+        finalized.autoKind !== parsedAiObj.kind ||
+        finalized.autoObtain !== parsedAiObj.obtain),
+    );
     if (
       nextCat !== r.category ||
       nextKind !== r.kind ||
@@ -485,21 +481,29 @@ export function reclassifyStoredItems(scope: "other" | "all" = "other", options:
       nextScore !== r.score ||
       e.price !== r.price ||
       Number(e.isFree) !== r.is_free ||
-      e.baseScore !== (r.base_score ?? null)
+      e.baseScore !== (r.base_score ?? null) ||
+      autoAiChanged
     ) {
       if (nextCat !== r.category || nextKind !== r.kind) {
         rerouted += 1;
         if (samples.length < 30) samples.push({ id: r.id, title: r.title, sourceId: r.source_id, fromKind: r.kind, toKind: nextKind, fromCategory: r.category, toCategory: nextCat });
       }
       let ai = r.ai;
-      if (ai && !getManualClassification(r.id) && (nextCat !== r.category || nextKind !== r.kind || nextObtain !== r.obtain)) {
-        try {
-          const parsed: unknown = JSON.parse(ai);
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) ai = JSON.stringify({
-            ...parsed, kind: nextKind, category: nextCat, obtain: nextObtain,
-            classificationCorrection: { previousKind: r.kind, previousCategory: r.category, previousObtain: r.obtain, reason: "来源固定分类或内容证据校验", at: new Date().toISOString() },
-          });
-        } catch { /* preserve malformed legacy AI */ }
+      if (finalized.aiObject && (autoAiChanged || (!manual && (nextCat !== r.category || nextKind !== r.kind || nextObtain !== r.obtain)))) {
+        ai = JSON.stringify(
+          manual
+            ? finalized.aiObject
+            : {
+                ...finalized.aiObject,
+                classificationCorrection: {
+                  previousKind: r.kind,
+                  previousCategory: r.category,
+                  previousObtain: r.obtain,
+                  reason: "来源固定分类或内容证据校验",
+                  at: new Date().toISOString(),
+                },
+              },
+        );
       }
       if (!options.dryRun) run(
         "UPDATE items SET category = ?, kind = ?, obtain = ?, base_score = ?, score = ?, ai = ?, price = ?, is_free = ? WHERE id = ?",

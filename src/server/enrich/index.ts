@@ -9,6 +9,7 @@ import { guessKind, isContentKind, KIND_LABEL, resolveKind, type ContentKind } f
 import { CATEGORY_LABEL, isCategory, type Category } from "../../shared/taxonomy.ts";
 import { categoryForSource, type SourceHints } from "../../shared/source-classification.ts";
 import { contentSignals, isSharedResource, QUESTION_TITLE, REVOKED_FREE } from "./evidence.ts";
+import { finalizeItemClassification } from "./finalize.ts";
 
 export { guessKind, isContentKind, KIND_LABEL, resolveKind, type ContentKind };
 export type { Category };
@@ -287,7 +288,7 @@ export function classify(
 export function isOfflineWorthy(title: string, summary: string, kind: string | null): boolean {
   if (kind !== "freebie") return false;
   const text = `${title} ${summary}`;
-  if (!OFFLINE_CLAIM_RE.test(text)) return false;
+  if (!OFFLINE_CLAIM_RE.test(text) && !contentSignals(title, summary).claim) return false;
   if (OFFLINE_EXCLUDE_RE.test(text)) return false;
   // 全英文的海外本地促销对中文站没有意义
   if ((text.match(/[\u4e00-\u9fff]/g) ?? []).length < 2) return false;
@@ -614,43 +615,52 @@ export function enrichItem(
   const guessed = classify(title, summary);
   const hintCat = raw.categoryHint ?? hints?.categoryHint ?? null;
   let category: Category = guessed.category === "other" && isCategory(hintCat) ? hintCat : guessed.category;
-  if (isSharedResource(title, raw.summary ?? "", raw.content ?? "", raw.url)) category = "pan";
-  category = categoryForSource(sourceId, category, hints);
+  let fallbackCategory: Category = category;
   let tags = guessed.tags;
   const codes = extractCodes(title, raw.content ?? raw.summary ?? "");
   const priceInfo = extractPrice(title, summary);
   const expiresAt = raw.expiresAt ?? guessExpiry(`${title} ${summary}`);
-  let obtain = guessObtain(title, summary, priceInfo);
-  const kindInput = {
+  const ruleObtain = guessObtain(title, summary, priceInfo);
+  const preKind = guessKind({
     title,
     summary,
     sourceId,
-    category,
-    obtain,
+    category: categoryForSource(sourceId, isSharedResource(title, raw.summary ?? "", raw.content ?? "", raw.url) ? "pan" : category, hints),
+    obtain: ruleObtain,
     isFree: priceInfo.isFree,
     price: priceInfo.price,
     freebieOnlySource: FREEBIE_ONLY_SOURCES.has(sourceId),
     kindHint: raw.kindHint ?? hints?.kindHint ?? null,
     guardEnabled: hints?.guardEnabled,
-  };
-  let kind = guessKind(kindInput);
-  // 实物福利必须是「能到店领到的实物福利」：好价（deal）和只撞上地点词的资讯/闲聊一律退回
-  if (category === "offline" && !isOfflineWorthy(title, summary, kind)) {
+  });
+  // 实物福利必须是「能到店领到的实物福利」：若不合格则预先用排除 offline 的规则重算 tags 与兜底分类
+  if (category === "offline" && !isOfflineWorthy(title, summary, preKind)) {
     const again = classify(title, summary, { excludeCategories: ["offline"] });
-    category =
+    fallbackCategory =
       again.category === "other" && isCategory(hintCat) && hintCat !== "offline" ? hintCat : again.category;
+    category = fallbackCategory;
     tags = again.tags;
-    kind = guessKind({ ...kindInput, category });
   }
-  // 白嫖证据校验（看摘要与价格）：抽奖、已取消免费、明确标价都不能算福利
-  const evidenced = enforceFreebieEvidence(kind, obtain, title, category, {
+  const finalized = finalizeItemClassification({
+    title,
     summary,
+    content: raw.content ?? "",
+    url: raw.url,
+    sourceId,
+    publishedAt: raw.publishedAt ?? null,
     price: priceInfo.price,
     isFree: priceInfo.isFree,
+    codes,
+    hints,
+    proposedCategory: category,
+    fallbackCategory,
+    proposedKind: preKind,
+    proposedObtain: ruleObtain,
+    aiKeep: null,
   });
-  kind = evidenced.kind;
-  obtain = (evidenced.obtain ?? obtain) as ObtainMode;
-  category = categoryForSource(sourceId, (evidenced.category ?? category) as Category, hints);
+  category = finalized.category;
+  const kind = finalized.kind;
+  const obtain = (finalized.obtain ?? ruleObtain) as ObtainMode;
   const { score, reason } = scoreItem({
     title,
     summary,
