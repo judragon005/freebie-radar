@@ -6,6 +6,7 @@ import { isBlocked, loadActiveBlockRules } from "./enrich/blocklist.ts";
 import { getPushSettings, passesPushFilters, sourceLabel } from "./push.ts";
 import { sendTelegram } from "./telegram.ts";
 import { buildHotReport } from "./hot.ts";
+import { visibilitySql, withActiveOnly, type VisibilityPolicy } from "./visibility.ts";
 export { sendTelegram };
 export type DigestItem = {
   id: number;
@@ -187,19 +188,39 @@ export async function runDaily(options: { dryRun?: boolean; date?: Date; log?: (
   return { date: key, count: items.length, text, pushed: true };
 }
 
-export function lastDigests(limit = 10) {
+export function lastDigests(limit = 10, visibility?: VisibilityPolicy) {
   const rows = all<{ date: string; item_ids: string; created_at: string; pushed_at: string | null; kind: string }>(
     "SELECT date, item_ids, created_at, pushed_at, kind FROM digests ORDER BY date DESC LIMIT ?",
     limit,
   );
-  return rows.map((r) => {
-    let count = 0;
+  const parsed = rows.map((r) => {
+    let ids: number[] = [];
     try {
-      count = (JSON.parse(r.item_ids) as number[]).length;
+      const raw = JSON.parse(r.item_ids) as unknown;
+      if (Array.isArray(raw)) ids = raw.filter((n): n is number => Number.isInteger(n) && n > 0);
     } catch {
-      count = 0;
+      ids = [];
     }
-    return { ...r, kind: r.kind ?? "daily", count };
+    return { row: r, ids };
+  });
+  if (!visibility) {
+    return parsed.map(({ row: r, ids }) => ({ ...r, kind: r.kind ?? "daily", count: ids.length }));
+  }
+  const uniqueIds = [...new Set(parsed.flatMap((entry) => entry.ids))];
+  const visibleIds = new Set<number>();
+  if (uniqueIds.length) {
+    const { where, params } = visibilitySql(withActiveOnly(visibility));
+    const marks = uniqueIds.map(() => "?").join(",");
+    const visibleRows = all<{ id: number }>(
+      `SELECT id FROM items WHERE id IN (${marks}) AND ${where.join(" AND ")}`,
+      ...uniqueIds,
+      ...params,
+    );
+    for (const vr of visibleRows) visibleIds.add(vr.id);
+  }
+  return parsed.map(({ row: r, ids }) => {
+    const kept = ids.filter((id) => visibleIds.has(id));
+    return { ...r, item_ids: JSON.stringify(kept), kind: r.kind ?? "daily", count: kept.length };
   });
 }
 
@@ -276,14 +297,14 @@ export function pickWeekly(date = new Date(), topN = 20): DigestItem[] {
   return dedupeByTitle(usable, []).slice(0, topN);
 }
 
-export function formatWeekly(items: DigestItem[], date = new Date()): string {
+export function formatWeekly(items: DigestItem[], date = new Date(), visibility?: VisibilityPolicy): string {
   const end = new Date(date);
   const start = new Date(end.getTime() - (WEEK_DAYS - 1) * 86_400_000);
   const range = shortDate(dayKey(start)) + " ~ " + shortDate(dayKey(end));
   const head = "🛰 资源雷达 · 本周精选（" + range + "）";
   if (!items.length) return head + "\n\n这一周没有新的可领资源，下周见。";
 
-  const hot = buildHotReport(WEEK_DAYS * 24).words.slice(0, 6).map((w) => w.w);
+  const hot = buildHotReport(WEEK_DAYS * 24, undefined, visibility).words.slice(0, 6).map((w) => w.w);
   const byCategory = new Map<string, number>();
   for (const it of items) {
     const key = it.category ? (CATEGORY_LABEL[it.category as keyof typeof CATEGORY_LABEL] ?? it.category) : "其它";
@@ -312,6 +333,25 @@ export function formatWeekly(items: DigestItem[], date = new Date()): string {
   });
   lines.push("来源：资源雷达多源聚合");
   return lines.join("\n");
+}
+
+/** 按日报/周报类型与日期键重算展示文本（用于公开站访客过滤移除条目后的即时重算，不改动数据库）。 */
+export function formatDigestByKind(
+  items: DigestItem[],
+  dateKey: string,
+  kind?: string | null,
+  visibility?: VisibilityPolicy,
+): string {
+  const isWeekly = kind === "weekly" || dateKey.includes("~");
+  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateKey);
+  const parsed = match
+    ? new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
+    : new Date();
+  if (isWeekly) {
+    const end = new Date(parsed.getTime() + (WEEK_DAYS - 1) * 86_400_000);
+    return formatWeekly(items, end, visibility);
+  }
+  return formatDigest(items, parsed);
 }
 
 export type WeeklyResult = { date: string; count: number; text: string; pushed: boolean; skippedReason?: string };

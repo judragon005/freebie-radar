@@ -11,6 +11,7 @@ import { guessObtain } from "./enrich/obtain.ts";
 import { applyChannelQuery } from "../shared/channel-query.ts";
 import { TitleDeduper } from "./enrich/dedup.ts";
 import { aiEnabled, config, pushEnabled } from "./config.ts";
+import { isItemVisible, resolveVisibility, visibilitySql, withActiveOnly, type VisibilityPolicy } from "./visibility.ts";
 import { cookieRunnerEgressPolicy, EgressGuardError, validateEgressUrl } from "./egress-guard.ts";
 import { createHttp } from "./http.ts";
 import { getCookieSettings, toPublicCookieStatus, updateCookieSettings, type CookieSiteKey } from "./cookie-store.ts";
@@ -54,7 +55,7 @@ import {
   runSource,
 } from "./collectors/index.ts";
 import type { RawItem } from "./collectors/types.ts";
-import { lastDigests, runDaily, runWeekly } from "./digest.ts";
+import { formatDigestByKind, lastDigests, runDaily, runWeekly } from "./digest.ts";
 import { buildHotReport, sourceQuality } from "./hot.ts";
 import { sendTelegram } from "./telegram.ts";
 import {
@@ -272,14 +273,21 @@ function loadClusterPool(
   kind: string | null | undefined,
   category: string | null | undefined,
   since: string,
+  vis?: VisibilityPolicy,
 ): ClusterPoolRow[] {
+  const effectiveVis = vis ? withActiveOnly(vis) : null;
+  if (effectiveVis && !isItemVisible({ status: "active", category: category ?? null }, effectiveVis)) {
+    return [];
+  }
   const bounded = category !== "game";
+  const visClause = effectiveVis ? visibilitySql(effectiveVis) : { where: ["status = 'active'"], params: [] };
   return all<ClusterPoolRow>(
     `SELECT id, title, title_key, url_key, canonical_id, category, kind, published_at, first_seen_at
        FROM items
-      WHERE status = 'active' AND kind IS ? AND category IS ?
+      WHERE ${visClause.where.join(" AND ")} AND kind IS ? AND category IS ?
         ${bounded ? "AND COALESCE(published_at, first_seen_at) >= ?" : ""}
       ORDER BY COALESCE(published_at, first_seen_at) DESC LIMIT ?`,
+    ...visClause.params,
     kind ?? null,
     category ?? null,
     ...(bounded ? [since] : []),
@@ -416,7 +424,7 @@ function createClusterScope(): (kind: string | null | undefined, category: strin
  * 必须用自包含 EXISTS 子查询过滤 —— merge=1 时的窗口函数子查询只查 items 单表，
  * 拿不到外层 JOIN 别名，写成 JOIN 会在 merge 模式下直接报错。
  */
-type QueryScope = { userId: number | null; publicMode: boolean; /** 管理员可在公开站查看 review/ignored 等非 active 状态 */ adminView?: boolean };
+type QueryScope = { userId: number | null; publicMode: boolean; /** 管理员可在公开站查看 review/ignored 等非 active 状态 */ adminView?: boolean; requireActiveOnly?: boolean };
 
 function buildItemsQuery(
   input: Record<string, string | undefined>,
@@ -427,10 +435,11 @@ function buildItemsQuery(
   const q = applyChannelQuery(input);
   const where: string[] = [];
   const params: SqlValue[] = [];
+  const vis = resolveVisibility(scope);
 
   const status = q.status ?? "active";
   // 待复核/已关闭这类状态只对管理员开放：公开站访客与普通用户永远只看 active
-  const adminStatusView = Boolean(scope.adminView) && status !== "active";
+  const adminStatusView = Boolean(scope.adminView) && !scope.requireActiveOnly && status !== "active";
   if (scope.publicMode && !adminStatusView) {
     where.push("status = 'active'");
     // 公开站：ignored 等价于「我关掉了这条」，active 等价于「我没关」
@@ -449,6 +458,8 @@ function buildItemsQuery(
       // status=all：不做个人过滤
     }
     // 未登录访客：隐藏/收藏状态在浏览器 localStorage 里，服务端不参与过滤
+  } else if (scope.requireActiveOnly) {
+    where.push("status = 'active'");
   } else if (status !== "all") {
     where.push("status = ?");
     params.push(status);
@@ -467,14 +478,11 @@ function buildItemsQuery(
       params.push(...cats);
     }
   }
-  // 公开演示站对未登录访客隐藏版权敏感分类（默认 pan/course）。
-  // 这两个分类聚合的是第三方网盘分享链接，公开展示等于向公众提供侵权作品指引。
-  // 只在公开站生效：自部署（SITE_MODE=selfhost）没有游客概念，全部分类可见。
-  // 这样「一键切换」只需改 SITE_MODE，不用再单独设 GUEST_HIDDEN_CATEGORIES。
-  if (scope.publicMode && scope.userId === null && config.guestHiddenCategories.length) {
-    const hidden = config.guestHiddenCategories;
-    where.push(`COALESCE(category, 'other') NOT IN (${hidden.map(() => "?").join(",")})`);
-    params.push(...hidden);
+  // 公开站未登录访客受 Guest Visibility 约束，排除版权敏感分类（默认 pan/course），安全放行 category IS NULL。
+  const catVis = visibilitySql({ ...vis, activeOnly: false });
+  if (catVis.where.length) {
+    where.push(...catVis.where);
+    params.push(...catVis.params);
   }
   // 反向排除分类：真福利频道要把「网盘资源 / 网课教程」这类长期资料型内容挡在外面
   if (q.excludeCategory) {
@@ -759,15 +767,27 @@ export function registerApi(app: Hono) {
       ? loadUserBlockRules(id.user.id, getUserPushConfig(id.user.id).useGlobalBlocks)
       : loadActiveBlockRules();
     const scope: QueryScope = { userId: id.user?.id ?? null, publicMode: id.siteMode === "public", adminView: id.isAdmin };
-    // 公开站未登录访客：个人收藏/已关闭在 localStorage，前端带 ids 列表来查
-    if (scope.publicMode && !scope.userId && q.ids) {
+    // 按 ID 列表反查（主要用于公开站访客 localStorage 收藏/隐藏），统一套用当前视角可见性边界
+    if (q.ids) {
       const ids = q.ids.split(",").map((x) => Number(x.trim())).filter((n) => Number.isInteger(n) && n > 0).slice(0, 100);
       if (!ids.length) return c.json({ total: 0, limit, offset, items: [] });
+      const vis = resolveVisibility(scope);
+      const { where: visWhere, params: visParams } = visibilitySql(vis);
+      const whereParts = [`id IN (${ids.map(() => "?").join(",")})`, ...visWhere];
       const rows = all<ItemRow>(
-        `SELECT ${LIST_COLUMNS} FROM items WHERE status = 'active' AND id IN (` + ids.map(() => "?").join(",") + ")",
+        `SELECT ${LIST_COLUMNS} FROM items WHERE ${whereParts.join(" AND ")}`,
         ...ids,
+        ...visParams,
       );
-      return c.json({ total: rows.length, limit, offset, items: rows.map((r) => ({ ...shape(r, [], null), dupCount: 1 })) });
+      return c.json({
+        total: rows.length,
+        limit,
+        offset,
+        items: applyUserStates(
+          rows.map((r) => ({ ...shape(r, [], null), dupCount: 1 })),
+          scope.publicMode ? scope.userId : null,
+        ),
+      });
     }
 
     const { where, params, subKeywords } = buildItemsQuery(q, rules, includeBlocked, scope);
@@ -865,17 +885,24 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   app.get("/api/items/:id/related", (c) => {
     const id = Number(c.req.param("id"));
     if (!Number.isFinite(id)) return c.json({ error: "bad id" }, 400);
+    const viewer = identityOf(c);
+    const vis = resolveVisibility({
+      publicMode: viewer.siteMode === "public",
+      userId: viewer.user?.id ?? null,
+      adminView: viewer.isAdmin,
+      requireActiveOnly: true,
+    });
     const self = get<ItemRow & { source_name?: string }>(
       `SELECT items.*, s.name AS source_name
          FROM items LEFT JOIN sources s ON s.id = items.source_id
         WHERE items.id = ?`,
       id,
     );
-    if (!self) return c.json({ items: [] });
+    if (!self || !isItemVisible(self, vis)) return c.json({ error: "not found" }, 404);
 
-// 与列表的「N 个来源」用同一个池子：同 (kind, category) 分组的 active 条目。
+    // 与列表的「N 个来源」用同一个池子：同 (kind, category) 分组的可见 active 条目。
     // 这样徽标数字一定等于展开条数 + 1；列表里那个数字就是这么算出来的。
-    const pool = loadClusterPool(self.kind, self.category, clusterSince());
+    const pool = loadClusterPool(self.kind, self.category, clusterSince(), vis);
     const index = buildClusterIndex(pool);
     const selfRoot = index.rootOf(id);
     const memberIds = pool
@@ -884,15 +911,22 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       .slice(0, 200);
     if (!memberIds.length) return c.json({ items: [] });
 
+    const { where: visWhere, params: visParams } = visibilitySql(vis, "items");
     const members = all<ItemRow & { source_name?: string }>(
       `SELECT items.*, s.name AS source_name
          FROM items LEFT JOIN sources s ON s.id = items.source_id
         WHERE items.id IN (${memberIds.map(() => "?").join(",")})
+          ${visWhere.length ? `AND ${visWhere.join(" AND ")}` : ""}
         ORDER BY items.score DESC, items.id ASC`,
       ...memberIds,
-    );
+      ...visParams,
+    ).filter((r) => isItemVisible(r, vis));
+    const pubUser = viewer.siteMode === "public" ? (viewer.user?.id ?? null) : null;
     return c.json({
-      items: members.map((r) => ({ ...shape(r, [], null), sourceName: r.source_name ?? r.source_id })),
+      items: applyUserStates(
+        members.map((r) => ({ ...shape(r, [], null), sourceName: r.source_name ?? r.source_id })),
+        pubUser,
+      ),
     });
   });
 
@@ -927,7 +961,12 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const row = get<ItemRow>("SELECT * FROM items WHERE id = ?", Number(c.req.param("id")));
     if (!row) return c.json({ error: "not found" }, 404);
     const id = identityOf(c);
-    if (id.siteMode === "public" && !id.isAdmin && row.status !== "active") return c.json({ error: "not found" }, 404);
+    const vis = resolveVisibility({
+      publicMode: id.siteMode === "public",
+      userId: id.user?.id ?? null,
+      adminView: id.isAdmin,
+    });
+    if (!isItemVisible(row, vis)) return c.json({ error: "not found" }, 404);
     const pubUser = id.siteMode === "public" ? (id.user?.id ?? null) : null;
     const subKeywords =
       id.siteMode === "public" ? pubUser !== null ? loadUserSubscriptions(pubUser) : []
@@ -1351,7 +1390,17 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   app.get("/api/stats", (c) => {
     const q = c.req.query();
     const viewer = identityOf(c);
-    const queryScope: QueryScope = { userId: viewer.user?.id ?? null, publicMode: viewer.siteMode === "public" };
+    const queryScope: QueryScope = {
+      userId: viewer.user?.id ?? null,
+      publicMode: viewer.siteMode === "public",
+      adminView: viewer.isAdmin,
+    };
+    const vis = resolveVisibility(queryScope);
+    const visSql = visibilitySql(vis);
+    const visClause = visSql.where.length ? `WHERE ${visSql.where.join(" AND ")}` : "";
+    const activeVisSql = visibilitySql(withActiveOnly(vis));
+    const activeClause = `WHERE ${activeVisSql.where.join(" AND ")}`;
+
     const statsCutoff = new Date(Date.now() - 14 * 86_400_000).toISOString();
     const totals = get<{
       total: number;
@@ -1373,9 +1422,10 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
               SUM(CASE WHEN ai_keep = 0 THEN 1 ELSE 0 END) AS aiRejected,
               SUM(CASE WHEN ai_keep = 1 AND COALESCE(obtain,'free') = 'free' AND COALESCE(published_at, first_seen_at) >= ? THEN 1 ELSE 0 END) AS cleanFree,
               SUM(CASE WHEN status='active' AND read_at IS NULL THEN 1 ELSE 0 END) AS unread
-       FROM items`,
+       FROM items ${visClause}`,
       new Date().toISOString(),
       statsCutoff,
+      ...visSql.params,
     );
 
     const hasChannelFilter = Boolean(
@@ -1396,21 +1446,25 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       );
     } else {
       byCategory = all<{ category: string | null; n: number }>(
-        "SELECT category, COUNT(*) AS n FROM items WHERE status='active' GROUP BY category ORDER BY n DESC",
+        `SELECT category, COUNT(*) AS n FROM items ${activeClause} GROUP BY category ORDER BY n DESC`,
+        ...activeVisSql.params,
       );
     }
     const byKind = all<{ kind: string | null; n: number }>(
-      "SELECT COALESCE(kind, 'freebie') AS kind, COUNT(*) AS n FROM items WHERE status='active' GROUP BY kind ORDER BY n DESC",
+      `SELECT COALESCE(kind, 'freebie') AS kind, COUNT(*) AS n FROM items ${activeClause} GROUP BY kind ORDER BY n DESC`,
+      ...activeVisSql.params,
     );
     const bySource = all<{ source_id: string; n: number }>(
-      "SELECT source_id, COUNT(*) AS n FROM items WHERE status='active' GROUP BY source_id ORDER BY n DESC",
+      `SELECT source_id, COUNT(*) AS n FROM items ${activeClause} GROUP BY source_id ORDER BY n DESC`,
+      ...activeVisSql.params,
     );
+    const last24hWhere = ["COALESCE(published_at, first_seen_at) >= ?", ...visSql.where];
     const last24h = get<{ n: number }>(
-      "SELECT COUNT(*) AS n FROM items WHERE COALESCE(published_at, first_seen_at) >= ?",
+      `SELECT COUNT(*) AS n FROM items WHERE ${last24hWhere.join(" AND ")}`,
       new Date(Date.now() - 86_400_000).toISOString(),
+      ...visSql.params,
     );
-    const id = identityOf(c);
-    const pubUser = id.siteMode === "public" ? (id.user?.id ?? null) : null;
+    const pubUser = viewer.siteMode === "public" ? (viewer.user?.id ?? null) : null;
     const userTotals = pubUser
       ? get<{ starred: number; hidden: number; read: number }>(
           "SELECT SUM(starred) AS starred, SUM(hidden) AS hidden, SUM(CASE WHEN read_at IS NOT NULL THEN 1 ELSE 0 END) AS read FROM user_item_states WHERE user_id = ?",
@@ -1426,10 +1480,14 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       totals: {
         total: totals?.total ?? 0,
         active: totals?.active ?? 0,
-        starred: userTotals ? (userTotals.starred ?? 0) : (totals?.starred ?? 0),
+        starred: vis.isPublicGuest ? 0 : userTotals ? (userTotals.starred ?? 0) : (totals?.starred ?? 0),
         expired: totals?.expired ?? 0,
         withCodes: totals?.withCodes ?? 0,
-        unread: userTotals ? (totals?.active ?? 0) - (userTotals.read ?? 0) : (totals?.unread ?? 0),
+        unread: vis.isPublicGuest
+          ? (totals?.active ?? 0)
+          : userTotals
+            ? Math.max(0, (totals?.active ?? 0) - (userTotals.read ?? 0))
+            : (totals?.unread ?? 0),
         last24h: last24h?.n ?? 0,
         blockRules,
         aiKept: totals?.aiKept ?? 0,
@@ -1440,11 +1498,12 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       byKind,
       bySource,
       price: get<{ free: number; under5: number; under10: number; known: number }>(
-        `SELECT SUM(CASE WHEN is_free = 1 OR price = 0 THEN 1 ELSE 0 END) AS free,
-                SUM(CASE WHEN price IS NOT NULL AND price > 0 AND price <= 5 THEN 1 ELSE 0 END) AS under5,
-                SUM(CASE WHEN price IS NOT NULL AND price > 5 AND price <= 10 THEN 1 ELSE 0 END) AS under10,
-                SUM(CASE WHEN price IS NOT NULL OR is_free = 1 THEN 1 ELSE 0 END) AS known
-         FROM items WHERE status = 'active'`,
+        `SELECT COALESCE(SUM(CASE WHEN is_free = 1 OR price = 0 THEN 1 ELSE 0 END), 0) AS free,
+                COALESCE(SUM(CASE WHEN price IS NOT NULL AND price > 0 AND price <= 5 THEN 1 ELSE 0 END), 0) AS under5,
+                COALESCE(SUM(CASE WHEN price IS NOT NULL AND price > 5 AND price <= 10 THEN 1 ELSE 0 END), 0) AS under10,
+                COALESCE(SUM(CASE WHEN price IS NOT NULL OR is_free = 1 THEN 1 ELSE 0 END), 0) AS known
+         FROM items ${activeClause}`,
+        ...activeVisSql.params,
       ),
       features: { ai: aiEnabled, push: pushEnabled, pushChannel: config.pushChannel },
     });
@@ -1653,7 +1712,14 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   });
 
   app.get("/api/hot", (c) => {
-    return c.json(buildHotReport(Number(c.req.query("hours") ?? 24), c.req.query("scope")));
+    const viewer = identityOf(c);
+    const vis = resolveVisibility({
+      publicMode: viewer.siteMode === "public",
+      userId: viewer.user?.id ?? null,
+      adminView: viewer.isAdmin,
+      requireActiveOnly: true,
+    });
+    return c.json(buildHotReport(Number(c.req.query("hours") ?? 24), c.req.query("scope"), vis));
   });
 
   app.get("/api/source-quality", (c) => {
@@ -1663,7 +1729,14 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   });
 
   app.get("/api/digests", (c) => {
-    return c.json({ digests: lastDigests(30) });
+    const viewer = identityOf(c);
+    const vis = resolveVisibility({
+      publicMode: viewer.siteMode === "public",
+      userId: viewer.user?.id ?? null,
+      adminView: viewer.isAdmin,
+      requireActiveOnly: true,
+    });
+    return c.json({ digests: lastDigests(30, vis) });
   });
 
   app.post("/api/digests/weekly", async (c) => {
@@ -1686,8 +1759,8 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
 
   app.get("/api/digests/:date", (c) => {
     const date = c.req.param("date");
-    const row = get<{ date: string; item_ids: string; payload: string; created_at: string; pushed_at: string | null }>(
-      "SELECT date, item_ids, payload, created_at, pushed_at FROM digests WHERE date = ?",
+    const row = get<{ date: string; item_ids: string; payload: string; created_at: string; pushed_at: string | null; kind: string | null }>(
+      "SELECT date, item_ids, payload, created_at, pushed_at, kind FROM digests WHERE date = ?",
       date,
     );
     if (!row) return c.json({ error: "not found" }, 404);
@@ -1703,25 +1776,43 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     } catch {
       text = "";
     }
-    const rawItems = ids.length
-      ? all<ItemRow>(`SELECT * FROM items WHERE id IN (${ids.map(() => "?").join(",")})`, ...ids)
-      : [];
-    const orderMap = new Map(ids.map((id, i) => [id, i]));
-    const items = [...rawItems].sort((a, b) => (orderMap.get(a.id) ?? 9999) - (orderMap.get(b.id) ?? 9999));
     const id = identityOf(c);
+    const vis = resolveVisibility({
+      publicMode: id.siteMode === "public",
+      userId: id.user?.id ?? null,
+      adminView: id.isAdmin,
+      requireActiveOnly: true,
+    });
+    const { where: visWhere, params: visParams } = visibilitySql(vis);
+    const rawItems = ids.length
+      ? all<ItemRow>(
+          `SELECT * FROM items WHERE id IN (${ids.map(() => "?").join(",")}) AND ${visWhere.join(" AND ")}`,
+          ...ids,
+          ...visParams,
+        )
+      : [];
+    const orderMap = new Map(ids.map((itemId, i) => [itemId, i]));
+    const items = [...rawItems]
+      .filter((r) => isItemVisible(r, vis))
+      .sort((a, b) => (orderMap.get(a.id) ?? 9999) - (orderMap.get(b.id) ?? 9999));
+    const filteredOut = items.length < ids.length;
+    if (filteredOut) {
+      text = formatDigestByKind(items, row.date, row.kind, vis);
+    }
+    const pubUser = id.siteMode === "public" ? (id.user?.id ?? null) : null;
     const subKeywords =
-      id.siteMode === "public" && id.user
-        ? loadUserSubscriptions(id.user.id)
+      id.siteMode === "public"
+        ? (pubUser !== null ? loadUserSubscriptions(pubUser) : [])
         : all<{ keyword: string }>("SELECT keyword FROM subscriptions").map((r) => r.keyword);
     return c.json({
       date: row.date,
       created_at: row.created_at,
       pushed_at: row.pushed_at,
       text,
-      count: ids.length,
+      count: items.length,
       items: applyUserStates(
         items.map((r) => shape(r, subKeywords)),
-        id.siteMode === "public" ? (id.user?.id ?? null) : null,
+        pubUser,
       ),
     });
   });
@@ -2165,7 +2256,8 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     scope: QueryScope,
     limit: number,
   ): RssItem[] {
-    const { where, params } = buildItemsQuery({ ...q, status: q.status ?? "active" }, rules, false, scope);
+    const effectiveScope: QueryScope = { ...scope, requireActiveOnly: true };
+    const { where, params } = buildItemsQuery({ ...q, status: "active" }, rules, false, effectiveScope);
     const clause = where.length ? "WHERE " + where.join(" AND ") : "";
     return all<RssItem>(
       "SELECT id, source_id, title, url, summary, content, category, kind, score, price, is_free, obtain, codes, " +
@@ -2225,7 +2317,9 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const q = c.req.query();
     const limit = Math.min(Math.max(Number(q.limit ?? 50), 1), 100);
     const rules = loadActiveBlockRules();
-    const items = rssQuery(q, rules, { userId: null, publicMode: false }, limit);
+    const scope: QueryScope = { userId: null, publicMode: isPublicSite, adminView: false, requireActiveOnly: true };
+    const vis = resolveVisibility(scope);
+    const items = rssQuery(q, rules, scope, limit);
     const qs = new URLSearchParams(q as Record<string, string>).toString();
     return sendFeed(
       c,
@@ -2233,7 +2327,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       "资源雷达 · 福利订阅",
       "全网福利、黑五好价、拼车交易、开源项目与新闻资讯的聚合订阅",
       "/rss.xml" + (qs ? "?" + qs : ""),
-      "public",
+      `public:${vis.cacheKey}`,
     );
   };
   app.get("/rss.xml", publicFeed);
@@ -2378,6 +2472,12 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     }
     const providerIds = (c.req.query("providers") ?? "").split(",").map((s) => s.trim()).filter(Boolean);
     const skipCache = c.req.query("refresh") === "1";
+    const vis = resolveVisibility({
+      publicMode: id.siteMode === "public",
+      userId: id.user?.id ?? null,
+      adminView: id.isAdmin,
+      requireActiveOnly: true,
+    });
     return streamSSE(c, async (sse) => {
       const ac = new AbortController();
       const abortAll = () => {
@@ -2389,7 +2489,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       else reqSignal?.addEventListener("abort", abortAll, { once: true });
       sse.onAbort(abortAll);
       try {
-        await searchExternal({ query: q, limit: 80, providerIds, skipCache, signal: ac.signal }, async (ev) => {
+        await searchExternal({ query: q, limit: 80, providerIds, skipCache, signal: ac.signal, visibility: vis }, async (ev) => {
           if (!sse.aborted && !ac.signal.aborted) await sse.writeSSE({ data: JSON.stringify(ev) });
         });
       } catch (err) {
@@ -2416,7 +2516,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const limit = Math.min(Math.max(Number(q.limit ?? 50), 1), 100);
     const cfg = getUserPushConfig(user.id);
     const rules = loadUserBlockRules(user.id, cfg.useGlobalBlocks);
-    let items = rssQuery(q, rules, { userId: user.id, publicMode: true }, mode === "feed" ? limit : 200);
+    let items = rssQuery(q, rules, { userId: user.id, publicMode: true, adminView: false, requireActiveOnly: true }, mode === "feed" ? limit : 200);
 
     if (mode === "push") {
       items = items.filter((it) =>
