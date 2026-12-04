@@ -68,6 +68,10 @@ _Avoid_: 嚴格模式、AI 規則
 當語意模型將 **Item（條目）** 判為真福利卻無任何結構性領取實證時，將其移出公開主視圖的隔離狀態，等待管理員複核放行或丟棄。
 _Avoid_: Review（易與語意模型自動審核混淆）
 
+**Classification Finalization（終態分類裁決）**:
+將採集規則、語意模型判決、**Evidence Gate（白嫖證據閘）**、**Fixed Category（源固定分類）** 與 **Manual Classification（人工分類鎖定）** 按固定優先序收斂為單一可落庫結果的唯一裁決入口，同步決定是否觸發 **Review Quarantine（人工待複核隔離）**。
+_Avoid_: 各路徑各自重算、事後補丁分類
+
 **Dedup Key（跨源合併鍵）**:
 從 **Item（條目）** 標題與雙語別名歸一化抽出的指紋，用於在查詢與推播時折疊不同 **Source（採集源）** 對同一資源的重複報導。
 _Avoid_: 將標題鍵與合併鍵分裂命名
