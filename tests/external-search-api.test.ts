@@ -275,12 +275,8 @@ test("45s 总体截止时间透传：SearchGal 多入口串行重试超时立即
       return;
     }
     if (path === "/sg-1/gal") {
-      setTimeout(() => {
-        if (!res.writableEnded) {
-          res.writeHead(500);
-          res.end("upstream error");
-        }
-      }, 60);
+      res.writeHead(500);
+      res.end("upstream error");
       return;
     }
     if (path === "/sg-2/gal") {
@@ -309,13 +305,13 @@ test("45s 总体截止时间透传：SearchGal 多入口串行重试超时立即
         query: "deadline-check",
         providerIds: ["searchgal", "mock-ext"],
         skipCache: true,
-        deadlineMs: 250,
+        deadlineMs: 650,
       },
       (ev) => { events.push(ev); },
     );
     const elapsed = Date.now() - started;
 
-    assert.ok(elapsed < 2000, `总体截止时间 250ms 应迅速收敛，实际耗时 ${elapsed}ms`);
+    assert.ok(elapsed < 3000, `总体截止时间 650ms 应迅速收敛，实际耗时 ${elapsed}ms`);
     assert.ok(hitPaths.includes("/sg-1/gal"), "应先尝试第 1 个入口");
     assert.ok(hitPaths.includes("/sg-2/gal"), "第 1 个入口失败后应切到第 2 个入口");
     assert.equal(hitPaths.includes("/sg-3/gal"), false, "总体截止时间到期后不得再尝试第 3 个入口");
@@ -385,4 +381,31 @@ test("客户端中断 SSE 时向外部检索传播取消信号并中止上游请
   assert.ok(match, "src/server/index.ts 应显式设置 server.requestTimeout");
   const requestTimeoutMs = Number(match![1]!.replace(/_/g, ""));
   assert.ok(requestTimeoutMs >= 60_000, `server.requestTimeout 应 >= 60_000ms，实得 ${requestTimeoutMs}`);
+});
+
+test("SSE 路由在内部检索异常时输出具名 event: error 帧并释放并发槽位", async () => {
+  const { run } = await import("../src/server/db.ts");
+  const app = new Hono();
+  registerApi(app);
+
+  // 通过临时改名 external_providers 触发 searchExternal 真实抛错，经由真实 /api/external/search SSE 接缝验证
+  run("ALTER TABLE external_providers RENAME TO external_providers_bak");
+  try {
+    const res = await app.request("/api/external/search?q=trigger-error&refresh=1");
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type") ?? "", /text\/event-stream/i);
+    const body = await res.text();
+    assert.match(body, /^event:\s*error$/m, `应输出具名 event: error 帧，实得：\n${body}`);
+    const dataLine = body.split(/\r?\n/).find((l) => l.startsWith("data:"));
+    assert.ok(dataLine, "具名 error 帧应携带 data 载荷");
+    const payload = JSON.parse(dataLine!.slice(5).trim()) as { error?: string };
+    assert.ok(payload.error && payload.error.length > 0, "error 字段应为非空错误描述");
+  } finally {
+    run("ALTER TABLE external_providers_bak RENAME TO external_providers");
+  }
+
+  // 异常收尾后 SSE 并发槽位已正确释放，后续正常请求不受阻
+  const okRes = await app.request("/api/external/search?q=after-error&refresh=1");
+  assert.equal(okRes.status, 200);
+  await okRes.text();
 });

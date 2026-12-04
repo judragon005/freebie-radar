@@ -365,6 +365,14 @@ test("PRIVATE_EGRESS_HOSTS 环境变量在 public 模式下按白名单精确放
     assert.equal(okRunner.status, 200);
     assert.equal((await okRunner.json()).ok, true);
 
+    // 公开多用户站下，普通用户个人 Webhook 严禁继承站长侧 PRIVATE_EGRESS_HOSTS（防跨租户 SSRF）
+    const { validateWebhookUrl } = await import("./src/server/webhook.ts");
+    assert.throws(
+      () => validateWebhookUrl("http://127.0.0.1:${runnerPort}/hook"),
+      /内网|保留|不允许/,
+      "public 模式下个人 Webhook 不得继承 PRIVATE_EGRESS_HOSTS",
+    );
+
     closeDb();
   `;
   const res = await new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {

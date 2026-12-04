@@ -95,36 +95,13 @@ function combineSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefin
   return a ?? b;
 }
 
-async function viaCurl(
-  url: string,
-  opts: FetchOptions,
-  timeoutMs: number,
-  proxy = "",
-  signal?: AbortSignal,
-): Promise<HttpResponse> {
-  if (signal?.aborted) throw abortError(signal);
-  const args = [
-    "-sS",
-    "--compressed",
-    "--max-time",
-    String(Math.max(1, Math.round(timeoutMs / 1000))),
-    "-A",
-    DEFAULT_UA,
-    "-H",
-    "accept-language: zh-CN,zh;q=0.9,en;q=0.8",
-    "-H",
-    "accept: text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.9,*/*;q=0.8",
-    "-w",
-    "\n__STATUS__%{http_code}\n__CT__%{content_type}\n__URL__%{url_effective}",
-  ];
-  if (opts.redirect !== "manual") args.push("-L", "--max-redirs", "5");
-  if (proxy) args.push("-x", proxy);
-  if ((opts.method ?? "GET") !== "GET") args.push("-X", opts.method!);
-  for (const [k, v] of Object.entries(opts.headers ?? {})) args.push("-H", `${k}: ${v}`);
-  if (opts.body) args.push("--data-binary", opts.body);
-  args.push(url);
-
-  return new Promise<HttpResponse>((resolve, reject) => {
+function execCurl<T>(
+  args: string[],
+  signal: AbortSignal | undefined,
+  parse: (out: Buffer) => T,
+): Promise<T> {
+  if (signal?.aborted) return Promise.reject(abortError(signal));
+  return new Promise<T>((resolve, reject) => {
     const child = spawn("curl", args);
     const chunks: Buffer[] = [];
     const errs: Buffer[] = [];
@@ -152,24 +129,58 @@ async function viaCurl(
         finish(() => reject(new Error("curl exit " + code + ": " + Buffer.concat(errs).toString("utf8").slice(0, 160))));
         return;
       }
-      const out = Buffer.concat(chunks);
-      const text = out.toString("utf8");
-      const m = /\n__STATUS__(\d+)\n__CT__([^\n]*)\n__URL__(.*)$/s.exec(text);
-      if (!m) {
-        finish(() => reject(new Error("curl 输出无法解析")));
-        return;
+      try {
+        const result = parse(Buffer.concat(chunks));
+        finish(() => resolve(result));
+      } catch (err) {
+        finish(() => reject(err instanceof Error ? err : new Error(String(err))));
       }
-      const bodyBytes = out.subarray(0, out.length - Buffer.byteLength(m[0], "utf8"));
-      const contentType = m[2] ?? "";
-      finish(() => resolve({
-        status: Number(m[1]),
-        url: m[3] || url,
-        headers: new Headers(contentType ? { "content-type": contentType } : {}),
-        bytes: bodyBytes,
-        body: decode(bodyBytes, contentType),
-        contentType,
-      }));
     });
+  });
+}
+
+async function viaCurl(
+  url: string,
+  opts: FetchOptions,
+  timeoutMs: number,
+  proxy = "",
+  signal?: AbortSignal,
+): Promise<HttpResponse> {
+  const args = [
+    "-sS",
+    "--compressed",
+    "--max-time",
+    String(Math.max(1, Math.round(timeoutMs / 1000))),
+    "-A",
+    DEFAULT_UA,
+    "-H",
+    "accept-language: zh-CN,zh;q=0.9,en;q=0.8",
+    "-H",
+    "accept: text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.9,*/*;q=0.8",
+    "-w",
+    "\n__STATUS__%{http_code}\n__CT__%{content_type}\n__URL__%{url_effective}",
+  ];
+  if (opts.redirect !== "manual") args.push("-L", "--max-redirs", "5");
+  if (proxy) args.push("-x", proxy);
+  if ((opts.method ?? "GET") !== "GET") args.push("-X", opts.method!);
+  for (const [k, v] of Object.entries(opts.headers ?? {})) args.push("-H", `${k}: ${v}`);
+  if (opts.body) args.push("--data-raw", opts.body);
+  args.push(url);
+
+  return execCurl(args, signal, (out) => {
+    const text = out.toString("utf8");
+    const m = /\n__STATUS__(\d+)\n__CT__([^\n]*)\n__URL__(.*)$/s.exec(text);
+    if (!m) throw new Error("curl 输出无法解析");
+    const bodyBytes = out.subarray(0, out.length - Buffer.byteLength(m[0], "utf8"));
+    const contentType = m[2] ?? "";
+    return {
+      status: Number(m[1]),
+      url: m[3] || url,
+      headers: new Headers(contentType ? { "content-type": contentType } : {}),
+      bytes: bodyBytes,
+      body: decode(bodyBytes, contentType),
+      contentType,
+    };
   });
 }
 
@@ -244,7 +255,7 @@ export function buildGuardedCurlArgs(
   }
   if ((opts.method ?? "GET") !== "GET") args.push("-X", opts.method!);
   for (const [k, v] of Object.entries(opts.headers ?? {})) args.push("-H", `${k}: ${v}`);
-  if (opts.body) args.push("--data-binary", opts.body);
+  if (opts.body) args.push("--data-raw", opts.body);
   args.push(target.url.toString());
   return args;
 }
@@ -257,59 +268,25 @@ async function viaCurlGuarded(
   userAgent: string,
   signal?: AbortSignal,
 ): Promise<HttpResponse> {
-  if (signal?.aborted) throw abortError(signal);
   const args = buildGuardedCurlArgs(target, opts, timeoutMs, proxy, userAgent);
-
-  return new Promise<HttpResponse>((resolve, reject) => {
-    const child = spawn("curl", args);
-    const chunks: Buffer[] = [];
-    const errs: Buffer[] = [];
-    let settled = false;
-    const finish = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener("abort", onAbort);
-      fn();
+  return execCurl(args, signal, (out) => {
+    const text = out.toString("utf8");
+    const m = /\n__STATUS__(\d+)\n__CT__([^\n]*)\n__LOC__([^\n]*)\n__URL__([^\n]*)$/.exec(text);
+    if (!m) throw new Error("curl 输出无法解析");
+    const bodyBytes = out.subarray(0, out.length - Buffer.byteLength(m[0], "utf8"));
+    const contentType = m[2] ?? "";
+    const location = (m[3] ?? "").trim();
+    const headers = new Headers();
+    if (contentType) headers.set("content-type", contentType);
+    if (location) headers.set("location", location);
+    return {
+      status: Number(m[1]),
+      url: m[4] || target.url.toString(),
+      headers,
+      bytes: bodyBytes,
+      body: decode(bodyBytes, contentType),
+      contentType,
     };
-    const onAbort = () => {
-      child.kill();
-      finish(() => reject(abortError(signal!)));
-    };
-    if (signal) {
-      if (signal.aborted) { onAbort(); return; }
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
-    child.stdout.on("data", (c: Buffer) => chunks.push(c));
-    child.stderr.on("data", (c: Buffer) => errs.push(c));
-    child.on("error", (err) => finish(() => reject(err)));
-    child.on("close", (code) => {
-      if (settled) return;
-      if (code !== 0) {
-        finish(() => reject(new Error("curl exit " + code + ": " + Buffer.concat(errs).toString("utf8").slice(0, 160))));
-        return;
-      }
-      const out = Buffer.concat(chunks);
-      const text = out.toString("utf8");
-      const m = /\n__STATUS__(\d+)\n__CT__([^\n]*)\n__LOC__([^\n]*)\n__URL__([^\n]*)$/.exec(text);
-      if (!m) {
-        finish(() => reject(new Error("curl 输出无法解析")));
-        return;
-      }
-      const bodyBytes = out.subarray(0, out.length - Buffer.byteLength(m[0], "utf8"));
-      const contentType = m[2] ?? "";
-      const location = (m[3] ?? "").trim();
-      const headers = new Headers();
-      if (contentType) headers.set("content-type", contentType);
-      if (location) headers.set("location", location);
-      finish(() => resolve({
-        status: Number(m[1]),
-        url: m[4] || target.url.toString(),
-        headers,
-        bytes: bodyBytes,
-        body: decode(bodyBytes, contentType),
-        contentType,
-      }));
-    });
   });
 }
 

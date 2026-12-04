@@ -752,6 +752,14 @@ export function registerApi(app: Hono) {
 
   registerPublicCache(app);
 
+  const viewerVisibility = (id: ReturnType<typeof identityOf>, requireActiveOnly = false) =>
+    resolveVisibility({
+      publicMode: id.siteMode === "public",
+      userId: id.user?.id ?? null,
+      adminView: id.isAdmin,
+      requireActiveOnly,
+    });
+
   app.get("/api/auth/check", (c) => {
     const id = identityOf(c);
     return c.json({ ok: true, protected: Boolean(config.adminToken) || id.adminLocked, isAdmin: id.isAdmin, adminLocked: id.adminLocked, adminHostAllowed: adminHostAllowed(c) });
@@ -767,8 +775,8 @@ export function registerApi(app: Hono) {
       ? loadUserBlockRules(id.user.id, getUserPushConfig(id.user.id).useGlobalBlocks)
       : loadActiveBlockRules();
     const scope: QueryScope = { userId: id.user?.id ?? null, publicMode: id.siteMode === "public", adminView: id.isAdmin };
-    // 按 ID 列表反查（主要用于公开站访客 localStorage 收藏/隐藏），统一套用当前视角可见性边界
-    if (q.ids) {
+    // 公开站未登录访客：个人收藏/已关闭在 localStorage，前端带 ids 列表来查；严格套用 Guest Visibility
+    if (scope.publicMode && !scope.userId && !scope.adminView && q.ids) {
       const ids = q.ids.split(",").map((x) => Number(x.trim())).filter((n) => Number.isInteger(n) && n > 0).slice(0, 100);
       if (!ids.length) return c.json({ total: 0, limit, offset, items: [] });
       const vis = resolveVisibility(scope);
@@ -785,7 +793,7 @@ export function registerApi(app: Hono) {
         offset,
         items: applyUserStates(
           rows.map((r) => ({ ...shape(r, [], null), dupCount: 1 })),
-          scope.publicMode ? scope.userId : null,
+          null,
         ),
       });
     }
@@ -886,12 +894,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const id = Number(c.req.param("id"));
     if (!Number.isFinite(id)) return c.json({ error: "bad id" }, 400);
     const viewer = identityOf(c);
-    const vis = resolveVisibility({
-      publicMode: viewer.siteMode === "public",
-      userId: viewer.user?.id ?? null,
-      adminView: viewer.isAdmin,
-      requireActiveOnly: true,
-    });
+    const vis = viewerVisibility(viewer, true);
     const self = get<ItemRow & { source_name?: string }>(
       `SELECT items.*, s.name AS source_name
          FROM items LEFT JOIN sources s ON s.id = items.source_id
@@ -961,11 +964,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const row = get<ItemRow>("SELECT * FROM items WHERE id = ?", Number(c.req.param("id")));
     if (!row) return c.json({ error: "not found" }, 404);
     const id = identityOf(c);
-    const vis = resolveVisibility({
-      publicMode: id.siteMode === "public",
-      userId: id.user?.id ?? null,
-      adminView: id.isAdmin,
-    });
+    const vis = viewerVisibility(id);
     if (!isItemVisible(row, vis)) return c.json({ error: "not found" }, 404);
     const pubUser = id.siteMode === "public" ? (id.user?.id ?? null) : null;
     const subKeywords =
@@ -1712,13 +1711,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   });
 
   app.get("/api/hot", (c) => {
-    const viewer = identityOf(c);
-    const vis = resolveVisibility({
-      publicMode: viewer.siteMode === "public",
-      userId: viewer.user?.id ?? null,
-      adminView: viewer.isAdmin,
-      requireActiveOnly: true,
-    });
+    const vis = viewerVisibility(identityOf(c), true);
     return c.json(buildHotReport(Number(c.req.query("hours") ?? 24), c.req.query("scope"), vis));
   });
 
@@ -1729,13 +1722,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
   });
 
   app.get("/api/digests", (c) => {
-    const viewer = identityOf(c);
-    const vis = resolveVisibility({
-      publicMode: viewer.siteMode === "public",
-      userId: viewer.user?.id ?? null,
-      adminView: viewer.isAdmin,
-      requireActiveOnly: true,
-    });
+    const vis = viewerVisibility(identityOf(c), true);
     return c.json({ digests: lastDigests(30, vis) });
   });
 
@@ -1777,12 +1764,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
       text = "";
     }
     const id = identityOf(c);
-    const vis = resolveVisibility({
-      publicMode: id.siteMode === "public",
-      userId: id.user?.id ?? null,
-      adminView: id.isAdmin,
-      requireActiveOnly: true,
-    });
+    const vis = viewerVisibility(id, true);
     const { where: visWhere, params: visParams } = visibilitySql(vis);
     const rawItems = ids.length
       ? all<ItemRow>(
@@ -1795,8 +1777,9 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     const items = [...rawItems]
       .filter((r) => isItemVisible(r, vis))
       .sort((a, b) => (orderMap.get(a.id) ?? 9999) - (orderMap.get(b.id) ?? 9999));
-    const filteredOut = items.length < ids.length;
-    if (filteredOut) {
+    // 周报正文含热词统计，公开访客视角必须按可见性重算，避免即便 item_ids 全可见也从热词段泄露隐藏分类
+    const needsRecompute = items.length < ids.length || (row.kind === "weekly" && vis.hiddenCategories.length > 0);
+    if (needsRecompute) {
       text = formatDigestByKind(items, row.date, row.kind, vis);
     }
     const pubUser = id.siteMode === "public" ? (id.user?.id ?? null) : null;
@@ -2472,12 +2455,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     }
     const providerIds = (c.req.query("providers") ?? "").split(",").map((s) => s.trim()).filter(Boolean);
     const skipCache = c.req.query("refresh") === "1";
-    const vis = resolveVisibility({
-      publicMode: id.siteMode === "public",
-      userId: id.user?.id ?? null,
-      adminView: id.isAdmin,
-      requireActiveOnly: true,
-    });
+    const vis = viewerVisibility(id, true);
     return streamSSE(c, async (sse) => {
       const ac = new AbortController();
       const abortAll = () => {

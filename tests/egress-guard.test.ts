@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { lookup } from "node:dns/promises";
 import { createServer } from "node:http";
 import { test } from "node:test";
@@ -460,4 +461,54 @@ test("Slice 4: 外呼 URL 仅放行 http(s)，External Hit 展示链接保留 ma
     }),
     /http\(s\)/i,
   );
+});
+
+test("Slice 5 (Review Fix): curl 使用 --data-raw 防 @ 本地文件读取，且尾点域名归一化不绕过 --resolve DNS Pinning", async () => {
+  const received: { host: string; body: string }[] = [];
+  const srv = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c: Buffer) => { body += c.toString("utf8"); });
+    req.on("end", () => {
+      received.push({ host: req.headers.host ?? "", body });
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("ok");
+    });
+  });
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  const addr = srv.address();
+  assert.ok(addr && typeof addr === "object");
+
+  try {
+    const resolver = (async () => [{ address: "127.0.0.1", family: 4 }]) as unknown as typeof lookup;
+    const policy = { allowPrivateHosts: ["rebinding.invalid"], resolver };
+    const target = await resolveEgressTarget(`http://rebinding.invalid.:${addr.port}/echo`, policy);
+
+    // 1. 尾点已被归一化，target.url 与 target.hostname 完全一致，--resolve 与请求主机名精确匹配
+    assert.equal(target.hostname, "rebinding.invalid");
+    assert.equal(target.url.hostname, "rebinding.invalid");
+    assert.equal(target.url.toString(), `http://rebinding.invalid:${addr.port}/echo`);
+
+    const curlArgs = buildGuardedCurlArgs(target, { method: "POST", body: "@/etc/passwd" }, 5000);
+    assert.ok(curlArgs.includes("--data-raw"), "curl 必须使用 --data-raw 防止 @ 本地文件读取");
+    assert.equal(curlArgs.includes("--data-binary"), false, "不得再使用 --data-binary");
+    assert.ok(curlArgs.includes(`rebinding.invalid:${addr.port}:127.0.0.1`));
+    assert.equal(curlArgs.at(-1), `http://rebinding.invalid:${addr.port}/echo`);
+
+    // 2. node 与 curl 两条真实传输路径皆能通过尾点域名 + @body 安全送达字面量
+    const transports: Array<"node" | "curl"> = ["node"];
+    if (spawnSync("curl", ["--version"], { stdio: "ignore" }).status === 0) transports.push("curl");
+    for (const transport of transports) {
+      const http = createHttp({ egressGuard: policy, transport, gapMs: 0, timeoutMs: 5000 });
+      const res = await http.raw(`http://rebinding.invalid.:${addr.port}/echo`, {
+        method: "POST",
+        body: "@/etc/passwd",
+        headers: { "content-type": "text/plain" },
+      });
+      assert.equal(res.status, 200, `[${transport}] 尾点域名应正常命中 DNS Pinning`);
+      assert.equal(received.at(-1)?.body, "@/etc/passwd", `[${transport}] @ 开头请求体必须作为字面量发送而非读本地文件`);
+    }
+  } finally {
+    srv.closeAllConnections();
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  }
 });

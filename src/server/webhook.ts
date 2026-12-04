@@ -15,7 +15,8 @@ export { isPublicAddress, type ResolvedAddress };
 function webhookPolicy(allowPrivate: boolean, resolver = lookup): EgressPolicy {
   return {
     allowPrivate,
-    allowPrivateHosts: config.privateEgressHosts,
+    // 公开多用户站严禁将站长侧 PRIVATE_EGRESS_HOSTS 透传给普通用户的个人 Webhook（防跨租户 SSRF）
+    allowPrivateHosts: isPublicSite ? [] : config.privateEgressHosts,
     rejectFragment: true,
     maxUrlLength: 500,
     maxRedirects: 0,

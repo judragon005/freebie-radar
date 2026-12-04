@@ -290,14 +290,24 @@ test("Path 1 (/api/items?ids= & /api/items): 公开站访客过滤隐藏分类�
   assert.equal(guestJson.total, 2);
   assert.equal(guestJson.items.find((i) => i.id === ids.activeSoft)?.starred, false, "访客不得看到全局 starred=1");
 
-  // 公开站 OAuth 登录用户：可见 active 的 pan/course，但不可见全局 ignored/review/expired
-  const userRes = await app.request(`/api/items?ids=${allIds}`, { headers: userHeaders });
-  assert.equal(userRes.status, 200);
-  const userJson = (await userRes.json()) as { items: { id: number }[] };
-  assert.deepEqual(
-    userJson.items.map((i) => i.id).sort((a, b) => a - b),
-    [ids.activeSoft, ids.activeNullCat, ids.activePan, ids.activeCourse].sort((a, b) => a - b),
+  // 公开站 OAuth 登录用户：?ids= 不绕过正常查询与个人屏蔽规则；主列表可见 active 的 pan/course 且屏蔽词生效
+  const signedInUserId = get<{ id: number }>("SELECT id FROM users LIMIT 1")!.id;
+  run(
+    "INSERT INTO user_block_rules(user_id,pattern,mode,scope,enabled,created_at) VALUES(?,'NebulaIDE','keyword','all',1,?)",
+    signedInUserId,
+    new Date().toISOString(),
   );
+  try {
+    const userRes = await app.request(`/api/items?merge=0&ids=${allIds}`, { headers: userHeaders });
+    assert.equal(userRes.status, 200);
+    const userJson = (await userRes.json()) as { items: { id: number }[] };
+    assert.equal(userJson.items.some((i) => i.id === ids.activeSoft), false, "登录用户带 ?ids= 不得绕过个人屏蔽词");
+    assert.ok(userJson.items.some((i) => i.id === ids.activePan), "登录用户可见 active pan");
+    assert.ok(userJson.items.some((i) => i.id === ids.activeCourse), "登录用户可见 active course");
+    assert.equal(userJson.items.some((i) => i.id === ids.reviewSoft), false, "登录用户不可见 review 条目");
+  } finally {
+    run("DELETE FROM user_block_rules WHERE user_id = ?", signedInUserId);
+  }
 
   // 公开站管理员（无需 OAuth Cookie，通过 ADMIN_TOKEN 在合法管理 Host 访问）：可见 pan/course 与非活跃条目
   const adminList = await app.request("/api/items?merge=0&category=pan", { headers: adminHeaders });
@@ -305,11 +315,10 @@ test("Path 1 (/api/items?ids= & /api/items): 公开站访客过滤隐藏分类�
   const adminListJson = (await adminList.json()) as { items: { id: number }[] };
   assert.ok(adminListJson.items.some((i) => i.id === ids.activePan), "公开站管理员应能看到 pan 分类");
 
-  const adminIdsRes = await app.request(`/api/items?ids=${allIds}`, { headers: adminHeaders });
-  assert.equal(adminIdsRes.status, 200);
-  const adminIdsJson = (await adminIdsRes.json()) as { items: { id: number }[] };
-  assert.ok(adminIdsJson.items.some((i) => i.id === ids.activePan));
-  assert.ok(adminIdsJson.items.some((i) => i.id === ids.reviewSoft));
+  const adminReviewList = await app.request("/api/items?merge=0&status=review", { headers: adminHeaders });
+  assert.equal(adminReviewList.status, 200);
+  const adminReviewJson = (await adminReviewList.json()) as { items: { id: number }[] };
+  assert.ok(adminReviewJson.items.some((i) => i.id === ids.reviewSoft));
 
   // 非管理 Host 带 ADMIN_TOKEN 必须降级为访客，不可绕过 Guest Visibility
   const wrongHost = await app.request(`http://public.example/api/items?ids=${allIds}`, { headers: adminHeaders });
@@ -630,6 +639,18 @@ test("Path 7 (/api/digests/:date & /api/digests): 过滤隐藏分类与非活跃
     assert.ok(guestWeekly.text.includes("共 1 条"));
     assert.equal(guestWeekly.text.includes("ZenithArchive"), false);
 
+    // 5b. 周报全部 item_ids 均可见但存储正文混入隐藏分类热词：公开访客仍强制按可见性重算周报正文
+    run(
+      "INSERT INTO digests(date,item_ids,payload,created_at,pushed_at,kind) VALUES('2026-11-18~11-24',?,?,?,NULL,'weekly')",
+      JSON.stringify([ids.activeSoft]),
+      JSON.stringify({ text: "WEEKLY-RAW-HOT ZenithArchive 泄露热词", count: 1 }),
+      new Date().toISOString(),
+    );
+    const guestWeeklyAllVisible = (await (await app.request("/api/digests/2026-11-18~11-24")).json()) as DigestResp;
+    assert.deepEqual(guestWeeklyAllVisible.items.map((i) => i.id), [ids.activeSoft]);
+    assert.equal(guestWeeklyAllVisible.text.includes("ZenithArchive"), false, "即便 item_ids 全可见，周报热词段也不得泄露隐藏分类");
+    assert.equal(guestWeeklyAllVisible.text.includes("WEEKLY-RAW-HOT"), false);
+
     // 6. /api/digests 列表同步遵守可见性边界
     const guestList = (await (await app.request("/api/digests")).json()) as {
       digests: { date: string; count: number; item_ids: string }[];
@@ -650,7 +671,7 @@ test("Path 7 (/api/digests/:date & /api/digests): 过滤隐藏分类与非活跃
     const stored = get<{ payload: string }>("SELECT payload FROM digests WHERE date = '2026-12-01'")!;
     assert.equal((JSON.parse(stored.payload) as { text: string }).text, rawStoredText);
   } finally {
-    run("DELETE FROM digests WHERE date IN ('2026-12-01', '2026-12-02', '2026-11-25~12-01')");
+    run("DELETE FROM digests WHERE date IN ('2026-12-01', '2026-12-02', '2026-11-25~12-01', '2026-11-18~11-24')");
   }
 });
 

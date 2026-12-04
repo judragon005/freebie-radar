@@ -212,6 +212,10 @@ export function validateEgressUrl(raw: string, policy: EgressPolicy = {}): Valid
 
   const hostname = normalizeHost(url.hostname);
   if (!hostname) throw new EgressGuardError("请求地址缺少主机名");
+  // 去掉域名尾点，避免 target.url 保留尾点导致 curl --resolve 与请求主机名失配而绕过 DNS Pinning
+  if (isIP(hostname) === 0 && url.hostname.endsWith(".")) {
+    url.hostname = hostname;
+  }
   const port = effectivePortOf(url);
 
   // 云端元数据硬封锁：最高优先级，无视任何模式、白名单或向后兼容开关
@@ -303,13 +307,12 @@ export async function resolveEgressTarget(
 }
 
 /** Cookie 执行器专用出口策略：仅隐式信任服务器环境变量 COOKIE_RUNNER_URL 或 PRIVATE_EGRESS_HOSTS。 */
-export function cookieRunnerEgressPolicy(overrides: EgressPolicy = {}): EgressPolicy {
+export function cookieRunnerEgressPolicy(): EgressPolicy {
   return {
     allowPrivateHosts: config.privateEgressHosts,
     trustedUrls: config.cookieRunnerUrl ? [config.cookieRunnerUrl] : [],
     requireAllowlist: true,
     rejectFragment: true,
     maxRedirects: 0,
-    ...overrides,
   };
 }

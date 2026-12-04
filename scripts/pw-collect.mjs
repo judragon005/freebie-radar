@@ -440,6 +440,24 @@ function isLoopbackSelfOrigin(origin, req) {
   );
 }
 
+function sendJson(res, status, payload, extraHeaders = {}) {
+  res.writeHead(status, { "content-type": "application/json; charset=utf-8", ...extraHeaders });
+  res.end(JSON.stringify(payload));
+}
+
+async function readAuthorizedBody(req, helperToken) {
+  let body;
+  try {
+    body = await parseRequestBody(req);
+  } catch (err) {
+    return { ok: false, status: err && err.status ? err.status : 400, code: (err && err.message) || "bad_request" };
+  }
+  const providedToken = extractPairingToken(req, body);
+  if (!providedToken) return { ok: false, status: 401, code: "missing_helper_token" };
+  if (!verifyHelperToken(providedToken, helperToken)) return { ok: false, status: 403, code: "invalid_helper_token" };
+  return { ok: true, body };
+}
+
 export function createLoopbackHandler(options = {}) {
   const lockedServer = (options.defaultServer ?? DEFAULT_SERVER).replace(/\/+$/, "");
   const lockedOrigin = parseLockedOrigin(lockedServer);
@@ -466,8 +484,7 @@ export function createLoopbackHandler(options = {}) {
         } else if (req.method !== "OPTIONS" && isLoopbackSelfOrigin(origin, req)) {
           // Same-origin request to the loopback helper itself (e.g., local POST /login form); do not emit CORS headers.
         } else {
-          res.writeHead(403, { "content-type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ ok: false, error: "origin_not_allowed" }));
+          sendJson(res, 403, { ok: false, error: "origin_not_allowed" });
           return;
         }
       } else if (req.method === "OPTIONS") {
@@ -480,18 +497,15 @@ export function createLoopbackHandler(options = {}) {
       try {
         u = new URL(req.url || "/", `http://${HELPER_HOST}:${HELPER_PORT}`);
       } catch {
-        res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: false, error: "invalid_url" }));
+        sendJson(res, 400, { ok: false, error: "invalid_url" });
         return;
       }
       if (u.pathname === "/status") {
         if (req.method !== "GET") {
-          res.writeHead(405, { allow: "GET", "content-type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ ok: false, error: "method_not_allowed" }));
+          sendJson(res, 405, { ok: false, error: "method_not_allowed" }, { allow: "GET" });
           return;
         }
-        res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: true, mode: "loopback-helper", busy, sites: Object.keys(SOURCE_IDS) }));
+        sendJson(res, 200, { ok: true, mode: "loopback-helper", busy, sites: Object.keys(SOURCE_IDS) });
         return;
       }
 
@@ -521,29 +535,22 @@ export function createLoopbackHandler(options = {}) {
         }
 
         if (req.method !== "POST") {
-          res.writeHead(405, { allow: "GET, POST", "content-type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ ok: false, error: "method_not_allowed" }));
+          sendJson(res, 405, { ok: false, error: "method_not_allowed" }, { allow: "GET, POST" });
           return;
         }
 
-        let body;
-        try {
-          body = await parseRequestBody(req);
-        } catch (err) {
-          const status = err && err.status ? err.status : 400;
-          sendHtml(res, status, "请求无效", `<h2>请求体格式错误</h2><p>${escapeHtml((err && err.message) || "bad_request")}</p>`);
+        const auth = await readAuthorizedBody(req, helperToken);
+        if (!auth.ok) {
+          if (auth.status === 401) {
+            sendHtml(res, 401, "缺少配对密钥", "<h2>缺少本机配对密钥</h2><p>请返回上一页并输入终端输出的 HELPER_TOKEN。</p>");
+          } else if (auth.status === 403) {
+            sendHtml(res, 403, "配对密钥无效", "<h2>配对密钥校验失败</h2><p>请核对本机终端输出的 HELPER_TOKEN 后重试。</p>");
+          } else {
+            sendHtml(res, auth.status, "请求无效", `<h2>请求体格式错误</h2><p>${escapeHtml(auth.code)}</p>`);
+          }
           return;
         }
-
-        const providedToken = extractPairingToken(req, body);
-        if (!providedToken) {
-          sendHtml(res, 401, "缺少配对密钥", "<h2>缺少本机配对密钥</h2><p>请返回上一页并输入终端输出的 HELPER_TOKEN。</p>");
-          return;
-        }
-        if (!verifyHelperToken(providedToken, helperToken)) {
-          sendHtml(res, 403, "配对密钥无效", "<h2>配对密钥校验失败</h2><p>请核对本机终端输出的 HELPER_TOKEN 后重试。</p>");
-          return;
-        }
+        const body = auth.body;
 
         const site = (typeof body.site === "string" && body.site.trim())
           ? body.site.trim()
@@ -586,50 +593,31 @@ export function createLoopbackHandler(options = {}) {
 
       if (u.pathname === "/collect") {
         if (req.method !== "POST") {
-          res.writeHead(405, { allow: "POST", "content-type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ ok: false, error: "method_not_allowed" }));
+          sendJson(res, 405, { ok: false, error: "method_not_allowed" }, { allow: "POST" });
           return;
         }
-        let body;
-        try {
-          body = await parseRequestBody(req);
-        } catch (err) {
-          const status = err && err.status ? err.status : 400;
-          res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ ok: false, error: (err && err.message) || "bad_request" }));
+        const auth = await readAuthorizedBody(req, helperToken);
+        if (!auth.ok) {
+          sendJson(res, auth.status, { ok: false, error: auth.code });
           return;
         }
-        const providedToken = extractPairingToken(req, body);
-        if (!providedToken) {
-          res.writeHead(401, { "content-type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ ok: false, error: "missing_helper_token" }));
-          return;
-        }
-        if (!verifyHelperToken(providedToken, helperToken)) {
-          res.writeHead(403, { "content-type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ ok: false, error: "invalid_helper_token" }));
-          return;
-        }
+        const body = auth.body;
         const rawSite = (typeof body.site === "string" ? body.site : u.searchParams.get("site") || "").trim();
         if (rawSite && !Object.hasOwn(SOURCE_IDS, rawSite)) {
-          res.writeHead(400, { "content-type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ ok: false, error: "invalid_site" }));
+          sendJson(res, 400, { ok: false, error: "invalid_site" });
           return;
         }
         if (busy) {
-          res.writeHead(409, { "content-type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ ok: false, error: "busy" }));
+          sendJson(res, 409, { ok: false, error: "busy" });
           return;
         }
         const jobs = rawSite ? [rawSite] : ["zhihu", "xhs", "xiaoheihe"];
         busy = true;
         try {
           const summary = await runJobsFn(jobs, { headless: true, server: lockedServer, token: lockedToken });
-          res.writeHead(200, { "content-type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ ok: true, summary }));
+          sendJson(res, 200, { ok: true, summary });
         } catch (err) {
-          res.writeHead(500, { "content-type": "application/json; charset=utf-8" });
-          res.end(JSON.stringify({ ok: false, error: String(err) }));
+          sendJson(res, 500, { ok: false, error: String(err) });
         } finally {
           busy = false;
         }
@@ -640,13 +628,22 @@ export function createLoopbackHandler(options = {}) {
       res.end("Freebie Radar Loopback Helper");
     } catch {
       if (!res.headersSent) {
-        res.writeHead(500, { "content-type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: false, error: "internal_error" }));
+        sendJson(res, 500, { ok: false, error: "internal_error" });
       } else {
         res.end();
       }
     }
   };
+
+  async function runScheduledJobs() {
+    if (busy || !lockedToken) return;
+    busy = true;
+    try {
+      await runJobsFn(["zhihu", "xhs", "xiaoheihe"], { headless: true, server: lockedServer, token: lockedToken });
+    } finally {
+      busy = false;
+    }
+  }
 
   return {
     handler,
@@ -655,8 +652,7 @@ export function createLoopbackHandler(options = {}) {
     lockedServer,
     lockedToken,
     isBusy: () => busy,
-    setBusy: (v) => { busy = v; },
-    runJobsFn,
+    runScheduledJobs,
   };
 }
 
@@ -691,14 +687,8 @@ export async function startLoopbackServer(options = {}) {
   let timer = null;
   if (collectIntervalMin > 0) {
     logger.log?.(`[pw-helper] 定时无头采集已开启，每 ${collectIntervalMin} 分钟按需运行并释放浏览器`);
-    timer = setInterval(async () => {
-      if (ctx.isBusy() || !ctx.lockedToken) return;
-      ctx.setBusy(true);
-      try {
-        await ctx.runJobsFn(["zhihu", "xhs", "xiaoheihe"], { headless: true, server: ctx.lockedServer, token: ctx.lockedToken });
-      } finally {
-        ctx.setBusy(false);
-      }
+    timer = setInterval(() => {
+      void ctx.runScheduledJobs();
     }, collectIntervalMin * 60_000);
     timer.unref();
   }
