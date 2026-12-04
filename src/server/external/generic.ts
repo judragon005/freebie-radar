@@ -78,7 +78,7 @@ export function createGenericProvider(row: {
       const body = method === "GET" ? undefined : fill(pickStr(spec.body, 4096) || `q=${encodeURIComponent(ctx.query)}`, ctx.query);
       if (body && !headers["content-type"]) headers["content-type"] = "application/x-www-form-urlencoded";
 
-      const res = await ctx.http.raw(outer, { method, headers, body, timeoutMs: ctx.timeoutMs });
+      const res = await ctx.http.raw(outer, { method, headers, body, timeoutMs: ctx.timeoutMs, signal: ctx.signal });
       if (res.status >= 400) throw new Error(`HTTP ${res.status}`);
       let data: unknown;
       try {

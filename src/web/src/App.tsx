@@ -592,7 +592,9 @@ export function App() {
   useEffect(() => {
     const restore = () => {
       const next = readFeedState(location.search);
-      setTab(readTab(location.hash)); setWorkspaceScope(readWorkspaceScope(location.search));
+      const nextTab = readTab(location.hash);
+      setTab(nextTab); setWorkspaceScope(readWorkspaceScope(location.search));
+      if (nextTab === "search") setSearchSeed(readSearchState(location.hash));
       applyFeedState(next);
       closeOverlays();
     };
@@ -604,7 +606,7 @@ export function App() {
     const p = new URLSearchParams(writeFeedSearch(location.search, feedState));
     if (workspaceScope === "site") p.set("workspace", "site"); else p.delete("workspace");
     const search = p.toString();
-    const url = tabUrl(location.pathname, search ? "?" + search : "", tab);
+    const url = tabUrl(location.pathname, search ? "?" + search : "", tab, location.hash);
     if (url !== location.pathname + location.search + location.hash) history.replaceState(history.state, "", url);
   }, [feedState, tab, workspaceScope]);
   const detailId = detail?.id;
@@ -793,7 +795,7 @@ export function App() {
     const targetScope = key === "admin" ? "site" : workspaceScope;
     if (targetScope === "site") p.set("workspace", "site"); else p.delete("workspace");
     const queryString = p.toString();
-    const url = tabUrl(location.pathname, queryString ? "?" + queryString : "", key);
+    const url = tabUrl(location.pathname, queryString ? "?" + queryString : "", key, location.hash);
     if (url !== location.pathname + location.search + location.hash) history.pushState(history.state, "", url);
     if (key === "admin") setWorkspaceScope("site");
     applyFeedState(nextFeed); closeOverlays(); setTab(key);
@@ -802,7 +804,7 @@ export function App() {
     const p = new URLSearchParams(writeFeedSearch(location.search, feedState));
     if (next === "site") p.set("workspace", "site"); else p.delete("workspace");
     const value = p.toString();
-    const url = tabUrl(location.pathname, value ? "?" + value : "", tab);
+    const url = tabUrl(location.pathname, value ? "?" + value : "", tab, location.hash);
     if (url !== location.pathname + location.search + location.hash) history.pushState(history.state, "", url);
     closeOverlays(); setWorkspaceScope(next);
   };

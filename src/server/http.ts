@@ -7,6 +7,7 @@ export type FetchOptions = {
   body?: string;
   timeoutMs?: number;
   redirect?: RequestRedirect;
+  signal?: AbortSignal;
 };
 
 export type HttpResponse = {
@@ -73,7 +74,25 @@ const CURL_OK = (() => {
   }
 })();
 
-async function viaCurl(url: string, opts: FetchOptions, timeoutMs: number, proxy = ""): Promise<HttpResponse> {
+function abortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  if (typeof signal.reason === "string" && signal.reason) return new Error(signal.reason);
+  return new Error("请求已中止");
+}
+
+function combineSignals(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
+  if (a && b) return AbortSignal.any([a, b]);
+  return a ?? b;
+}
+
+async function viaCurl(
+  url: string,
+  opts: FetchOptions,
+  timeoutMs: number,
+  proxy = "",
+  signal?: AbortSignal,
+): Promise<HttpResponse> {
+  if (signal?.aborted) throw abortError(signal);
   const args = [
     "-sS",
     "--compressed",
@@ -99,46 +118,65 @@ async function viaCurl(url: string, opts: FetchOptions, timeoutMs: number, proxy
     const child = spawn("curl", args);
     const chunks: Buffer[] = [];
     const errs: Buffer[] = [];
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      fn();
+    };
+    const onAbort = () => {
+      child.kill();
+      finish(() => reject(abortError(signal!)));
+    };
+    if (signal) {
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
     child.stdout.on("data", (c: Buffer) => chunks.push(c));
     child.stderr.on("data", (c: Buffer) => errs.push(c));
-    child.on("error", reject);
+    child.on("error", (err) => finish(() => reject(err)));
     child.on("close", (code) => {
+      if (settled) return;
       if (code !== 0) {
-        reject(new Error("curl exit " + code + ": " + Buffer.concat(errs).toString("utf8").slice(0, 160)));
+        finish(() => reject(new Error("curl exit " + code + ": " + Buffer.concat(errs).toString("utf8").slice(0, 160))));
         return;
       }
       const out = Buffer.concat(chunks);
       const text = out.toString("utf8");
       const m = /\n__STATUS__(\d+)\n__CT__([^\n]*)\n__URL__(.*)$/s.exec(text);
       if (!m) {
-        reject(new Error("curl 输出无法解析"));
+        finish(() => reject(new Error("curl 输出无法解析")));
         return;
       }
       const bodyBytes = out.subarray(0, out.length - Buffer.byteLength(m[0], "utf8"));
       const contentType = m[2] ?? "";
-      resolve({
+      finish(() => resolve({
         status: Number(m[1]),
         url: m[3] || url,
         headers: new Headers(contentType ? { "content-type": contentType } : {}),
         bytes: bodyBytes,
         body: decode(bodyBytes, contentType),
         contentType,
-      });
+      }));
     });
   });
 }
 
 
-export function createHttp(options: { proxy?: string; timeoutMs?: number; gapMs?: number; userAgent?: string } = {}): HttpClient {
+export function createHttp(options: { proxy?: string; timeoutMs?: number; gapMs?: number; userAgent?: string; signal?: AbortSignal } = {}): HttpClient {
   const proxy = options.proxy ?? "";
   const timeoutMs = options.timeoutMs ?? config.fetchTimeoutMs;
   const gapMs = options.gapMs ?? config.minRequestGapMs;
   const ua = options.userAgent ?? DEFAULT_UA;
+  const baseSignal = options.signal;
   let lastAt = 0;
 
-  async function waitGap() {
+  async function waitGap(signal?: AbortSignal) {
+    if (signal?.aborted) throw abortError(signal);
     const wait = lastAt + gapMs - Date.now();
     if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    if (signal?.aborted) throw abortError(signal);
     lastAt = Date.now();
   }
 
@@ -148,22 +186,26 @@ export function createHttp(options: { proxy?: string; timeoutMs?: number; gapMs?
    * curl 不可用（本地 Windows 开发）时回退到 fetch。
    */
   async function raw(url: string, opts: FetchOptions = {}): Promise<HttpResponse> {
-    await waitGap();
+    const callerSignal = combineSignals(baseSignal, opts.signal);
+    await waitGap(callerSignal);
     const timeout = opts.timeoutMs ?? timeoutMs;
     const startedAt = Date.now();
 
     if (CURL_OK) {
       try {
-        return await viaCurl(url, opts, timeout, proxy);
+        return await viaCurl(url, opts, timeout, proxy, callerSignal);
       } catch (err) {
+        if (callerSignal?.aborted) throw abortError(callerSignal);
         // curl 已经跑满超时就不再回退 fetch —— 否则同一个慢源要白等两倍超时。
         // 只有"快速失败"（TLS 指纹、curl 不可用）才值得换 fetch 再试一次。
         if (Date.now() - startedAt >= timeout * 0.8) throw err;
       }
     }
 
+    if (callerSignal?.aborted) throw abortError(callerSignal);
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), timeout);
+    const fetchSignal = combineSignals(ac.signal, callerSignal)!;
     const init: RequestInit & { dispatcher?: unknown } = {
       method: opts.method ?? "GET",
       headers: {
@@ -173,7 +215,7 @@ export function createHttp(options: { proxy?: string; timeoutMs?: number; gapMs?
         ...opts.headers,
       },
       redirect: opts.redirect ?? "follow",
-      signal: ac.signal,
+      signal: fetchSignal,
       body: opts.body,
     };
     let doFetch: typeof fetch = fetch;

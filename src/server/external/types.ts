@@ -30,6 +30,7 @@ export type ExternalContext = {
   limit: number;
   config: Record<string, unknown>;
   timeoutMs: number;
+  signal?: AbortSignal;
   http: HttpClient;
   log: (message: string) => void;
 };

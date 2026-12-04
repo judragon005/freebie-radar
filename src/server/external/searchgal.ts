@@ -29,6 +29,7 @@ async function tryBase(ctx: Parameters<ExternalProvider["search"]>[0], baseUrl: 
     },
     body: `game=${encodeURIComponent(ctx.query)}`,
     timeoutMs: ctx.timeoutMs,
+    signal: ctx.signal,
   });
   if (res.status >= 400) throw new Error(`HTTP ${res.status}`);
 
@@ -97,9 +98,15 @@ export const searchgalProvider: ExternalProvider = {
 
     let lastError: Error | null = null;
     for (const base of bases) {
+      if (ctx.signal?.aborted) {
+        throw ctx.signal.reason instanceof Error ? ctx.signal.reason : new Error("外部检索超时");
+      }
       try {
         return await tryBase(ctx, base, perSite);
       } catch (err) {
+        if (ctx.signal?.aborted) {
+          throw ctx.signal.reason instanceof Error ? ctx.signal.reason : new Error("外部检索超时");
+        }
         lastError = err instanceof Error ? err : new Error(String(err));
       }
     }
