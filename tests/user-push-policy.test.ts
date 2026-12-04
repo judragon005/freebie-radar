@@ -420,3 +420,55 @@ test("Slice 4b: 個人推播保留 canonical_id 零 Token 折疊且不呼叫 LLM
   assert.equal(outbox.length, 1, "僅應發出 1 次 Telegram 請求，無任何 LLM 去重請求");
   assert.ok(outbox[0]!.url.includes("api.telegram.org"), "唯一出站請求應為 Telegram");
 });
+
+test("回歸：batchIntervalMin === 0 時即時溢位（overflow）不可寫入 queued，且 previewUserPush 不受捨棄項去重污染", async () => {
+  run("DELETE FROM items");
+  const userId = seedUser();
+  saveUserPushConfig(userId, {
+    enabled: true,
+    botToken: "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ12345",
+    chatId: "999888777",
+    quietEnabled: false,
+    dedupeByTitle: false,
+    instantScore: 80,
+    batchScore: 60,
+    maxPerInstant: 1,
+    maxPerHour: 10,
+    batchIntervalMin: 0,
+    routes: [],
+  });
+
+  // 1. dispatchUserPush：2 筆即時達標項目超過 maxPerInstant=1，第 2 筆 overflow 不應寫入 queued
+  const instant1 = seedItem({ title: "即時達標項目一：免費領取開發者額度", score: 92 });
+  const instant2 = seedItem({ title: "即時達標項目二：免費領取雲端儲存空間", score: 90 });
+  const sent = await dispatchUserPush("linuxdo-welfare", [
+    freshOf(instant1, { title: "即時達標項目一：免費領取開發者額度", score: 92 }),
+    freshOf(instant2, { title: "即時達標項目二：免費領取雲端儲存空間", score: 90 }),
+  ]);
+  assert.equal(sent, 1);
+  const overflowCount = get<{ n: number }>(
+    "SELECT COUNT(*) AS n FROM user_push_deliveries WHERE user_id = ? AND item_id = ?",
+    userId,
+    instant2,
+  )?.n ?? 0;
+  assert.equal(overflowCount, 0, "batchIntervalMin=0 時 overflow 項目不可寫入 user_push_deliveries(queued)");
+
+  // 2. previewUserPush：開啟標題去重且 batchIntervalMin=0 時，較新的僅達攢批項不可污染後續同題即時項，且計入 lowScore
+  run("DELETE FROM items");
+  saveUserPushConfig(userId, {
+    dedupeByTitle: true,
+    maxPerInstant: 5,
+    batchIntervalMin: 0,
+  });
+  const nowMs = Date.now();
+  const newerBatchOnlyAt = new Date(nowMs).toISOString();
+  const olderInstantAt = new Date(nowMs - 60_000).toISOString();
+  const sharedTitle = "限時免費領取年度專業版工具授權";
+  seedItem({ title: sharedTitle, score: 68, publishedAt: newerBatchOnlyAt });
+  seedItem({ title: sharedTitle, score: 90, publishedAt: olderInstantAt });
+
+  const pv = previewUserPush(userId, 10);
+  assert.equal(pv.instantTotal, 1, "較舊的即時達標項不應被已捨棄的同題攢批項標記為重複");
+  assert.equal(pv.rejectedBy.duplicate, 0, "不應出現誤判去重");
+  assert.equal(pv.rejectedBy.lowScore, 1, "batchIntervalMin=0 時被捨棄的僅達攢批項應計入 rejectedBy.lowScore");
+});

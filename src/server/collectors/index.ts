@@ -1,7 +1,7 @@
 import { aiEnabled, config, pushEnabled } from "../config.ts";
 import { all, get, run, tx } from "../db.ts";
 import { enrichItem, FREEBIE_ONLY_SOURCES, isCategory, type ContentKind } from "../enrich/index.ts";
-import { finalizeItemClassification } from "../enrich/finalize.ts";
+import { finalizeItemClassification, parseStoredAi } from "../enrich/finalize.ts";
 import { resolveDbMergeKey } from "../enrich/alias.ts";
 import { getAiSettings, matchesEntryNoise, shouldPassSourceToAi, shouldReview, type AiVerdict } from "../enrich/ai.ts";
 import { enqueueForAi, reviewFreshNow, setPostReviewHandler } from "../enrich/ai-queue.ts";
@@ -609,19 +609,9 @@ export function persist(
       );
       if (existing) {
         let existingQuality: number | null = existing.ai_quality ?? null;
-        let storedAiObj: Record<string, unknown> | null = null;
-        if (existing.ai) {
-          try {
-            const parsed: unknown = JSON.parse(existing.ai);
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-              storedAiObj = parsed as Record<string, unknown>;
-              if (existingQuality === null && typeof storedAiObj.quality === "number") {
-                existingQuality = storedAiObj.quality;
-              }
-            }
-          } catch {
-            storedAiObj = null;
-          }
+        let storedAiObj = parseStoredAi(existing.ai);
+        if (storedAiObj && existingQuality === null && typeof storedAiObj.quality === "number") {
+          existingQuality = storedAiObj.quality;
         }
         const promotedFromUpcoming =
           existing.ai_keep === 0 &&
@@ -640,6 +630,12 @@ export function persist(
           storedAiObj && isCategory(storedAiObj.category) && storedAiObj.category !== "other"
             ? storedAiObj.category
             : null;
+        const storedAiKeep =
+          existing.ai_keep !== null
+            ? existing.ai_keep === 1
+            : typeof storedAiObj?.keep === "boolean"
+              ? storedAiObj.keep
+              : null;
         const finalized = finalizeItemClassification({
           title: e.title,
           summary: e.summary ?? "",
@@ -654,8 +650,9 @@ export function persist(
           proposedCategory: verdict && isCategory(verdict.category) ? verdict.category : (storedAiCategory ?? e.category),
           fallbackCategory: e.category,
           proposedKind: verdict ? verdict.kind : existing.kind,
-          proposedObtain: verdict ? (verdict.obtain ?? e.obtain) : (existing.ai_keep === null ? e.obtain : existing.obtain ?? e.obtain),
-          aiKeep: verdict ? verdict.keep : (existing.ai_keep === null ? null : existing.ai_keep === 1),
+          kindHint: raw.kindHint ?? srcHints?.kindHint ?? null,
+          proposedObtain: verdict ? (verdict.obtain ?? e.obtain) : (storedAiKeep === null ? e.obtain : existing.obtain ?? e.obtain),
+          aiKeep: verdict ? verdict.keep : storedAiKeep,
           aiQuality: verdict ? (verdict.quality ?? null) : existingQuality,
           aiPayload: verdict ? { ...verdict } : storedAiObj,
           evaluateReview: Boolean(verdict),
@@ -695,7 +692,7 @@ export function persist(
           e.isFree ? 1 : 0,
           finalized.aiJson,
           finalized.obtain,
-          verdict ? (finalized.aiKeep ? 1 : 0) : null,
+          finalized.aiKeep === null ? null : (finalized.aiKeep ? 1 : 0),
           finalized.kind,
           verdict ? finalized.aiQuality : null,
           e.imageUrl,
@@ -726,7 +723,8 @@ export function persist(
         hints: srcHints,
         proposedCategory: verdict && isCategory(verdict.category) ? verdict.category : e.category,
         fallbackCategory: e.category,
-        proposedKind: verdict ? verdict.kind : e.kind,
+        proposedKind: verdict ? verdict.kind : undefined,
+        kindHint: raw.kindHint ?? srcHints?.kindHint ?? null,
         proposedObtain: verdict?.obtain ?? e.obtain,
         aiKeep: verdict ? verdict.keep : null,
         aiQuality: verdict?.quality ?? null,

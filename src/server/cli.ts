@@ -1,7 +1,7 @@
 import { pathToFileURL } from "node:url";
 import { all, get, migrate, run } from "./db.ts";
 import { enforceFreebieEvidence, enrichItem, isCategory } from "./enrich/index.ts";
-import { finalizeItemClassification } from "./enrich/finalize.ts";
+import { finalizeItemClassification, parseStoredAi } from "./enrich/finalize.ts";
 import { resolveDbMergeKey } from "./enrich/alias.ts";
 import { backfillAi } from "./ai-admin.ts";
 import { runAll, runSource, ensureSources } from "./collectors/index.ts";
@@ -37,24 +37,21 @@ export function reclassifyAllItems(): { scanned: number; changed: number } {
       tags,
     }, row.source_id, hints);
     if (!e) continue;
-    let parsedAiObj: Record<string, unknown> | null = null;
-    let proposedCategory: string | null = e.category;
-    let proposedObtain: string | null = row.obtain ?? e.obtain;
-    let finalQuality: number | null = null;
-    let aiKind: string | undefined;
-    if (row.ai) {
-      try {
-        const parsed: unknown = JSON.parse(row.ai);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          parsedAiObj = parsed as Record<string, unknown>;
-          if (isCategory(parsedAiObj.category)) proposedCategory = parsedAiObj.category;
-          if (isObtainMode(parsedAiObj.obtain)) proposedObtain = parsedAiObj.obtain;
-          if (typeof parsedAiObj.quality === "number") finalQuality = parsedAiObj.quality;
-          if (typeof parsedAiObj.kind === "string") aiKind = parsedAiObj.kind;
-        }
-      } catch { /* preserve malformed legacy AI */ }
-    }
-    const aiKeepBool = row.ai_keep === null ? null : row.ai_keep === 1;
+    const parsedAiObj = parseStoredAi(row.ai);
+    const proposedCategory: string | null =
+      parsedAiObj && isCategory(parsedAiObj.category) ? parsedAiObj.category : e.category;
+    const proposedObtain: string | null =
+      parsedAiObj && isObtainMode(parsedAiObj.obtain) ? parsedAiObj.obtain : (row.obtain ?? e.obtain);
+    const finalQuality: number | null =
+      parsedAiObj && typeof parsedAiObj.quality === "number" ? parsedAiObj.quality : null;
+    const aiKind: string | undefined =
+      parsedAiObj && typeof parsedAiObj.kind === "string" ? parsedAiObj.kind : undefined;
+    const aiKeepBool =
+      row.ai_keep !== null
+        ? row.ai_keep === 1
+        : typeof parsedAiObj?.keep === "boolean"
+          ? parsedAiObj.keep
+          : null;
     const finalized = finalizeItemClassification({
       title: row.title,
       summary: row.summary ?? "",
@@ -82,9 +79,10 @@ export function reclassifyAllItems(): { scanned: number; changed: number } {
     if (finalized.category !== row.category) changed += 1;
     const titleKey = resolveDbMergeKey(row.title, row.summary ?? "");
     const nextAi = finalized.aiJson ?? row.ai;
+    const nextAiKeep = finalized.aiKeep === null ? null : (finalized.aiKeep ? 1 : 0);
     run(
-      "UPDATE items SET category = ?, obtain = ?, kind = ?, ai_quality = COALESCE(?, ai_quality), ai = ?, tags = ?, base_score = ?, score = ?, expires_at = ?, price = ?, is_free = ?, codes = ?, title_key = ?, status = ? WHERE id = ?",
-      finalized.category, finalized.obtain, finalized.kind, finalized.aiQuality, nextAi, JSON.stringify(e.tags),
+      "UPDATE items SET category = ?, obtain = ?, kind = ?, ai_keep = COALESCE(?, ai_keep), ai_quality = COALESCE(?, ai_quality), ai = ?, tags = ?, base_score = ?, score = ?, expires_at = ?, price = ?, is_free = ?, codes = ?, title_key = ?, status = ? WHERE id = ?",
+      finalized.category, finalized.obtain, finalized.kind, nextAiKeep, finalized.aiQuality, nextAi, JSON.stringify(e.tags),
       e.baseScore, finalized.score, e.expiresAt,
       e.price, e.isFree ? 1 : 0, JSON.stringify(e.codes), titleKey,
       finalized.status, row.id,
@@ -203,17 +201,8 @@ async function main() {
       );
       const dist: Record<string, number> = {};
       for (const r of rows) {
-        let fromAi: string | null = null;
-        let parsedAi: Record<string, unknown> | null = null;
-        if (r.ai) {
-          try {
-            const parsed: unknown = JSON.parse(r.ai);
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-              parsedAi = parsed as Record<string, unknown>;
-              if (isObtainMode(parsedAi.obtain)) fromAi = parsedAi.obtain;
-            }
-          } catch { /* preserve malformed legacy AI */ }
-        }
+        const parsedAi = parseStoredAi(r.ai);
+        const fromAi: string | null = parsedAi && isObtainMode(parsedAi.obtain) ? parsedAi.obtain : null;
         const price = extractPrice(r.title, r.summary);
         const fallback = guessObtain(r.title, r.summary ?? "", price);
         const mode = enforceFreebieEvidence(isContentKind(r.kind) ? r.kind : "info", fromAi ?? fallback, r.title, r.category, { summary: r.summary, ...price }).obtain ?? fallback;

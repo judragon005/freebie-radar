@@ -30,6 +30,7 @@ export type FinalizeClassificationInput = {
   proposedCategory?: string | null;
   fallbackCategory?: string | null;
   proposedKind?: unknown;
+  kindHint?: ContentKind | string | null;
   proposedObtain?: string | null;
   aiKeep?: boolean | null;
   aiQuality?: number | null;
@@ -64,6 +65,19 @@ export type FinalizeClassificationResult = {
   aiObject: Record<string, unknown> | null;
   aiJson: string | null;
 };
+
+/** 安全解析 items.ai 欄位中的 JSON 物件；格式異常或非物件時回傳 null */
+export function parseStoredAi(raw: string | null | undefined): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * 終態分類裁決（Classification Finalization）唯一純函式深模組入口。
@@ -104,7 +118,7 @@ export function finalizeItemClassification(
     isFree: input.isFree,
     price: input.price,
     freebieOnlySource: FREEBIE_ONLY_SOURCES.has(sourceId),
-    kindHint: hints?.kindHint ?? null,
+    kindHint: input.kindHint ?? hints?.kindHint ?? null,
     guardEnabled: hints?.guardEnabled,
   };
   const resolvedKind =
@@ -131,7 +145,8 @@ export function finalizeItemClassification(
     obtain: autoObtain,
     price: input.price,
   });
-  const routedCategory = categoryForSource(sourceId, demotedEditorial, hints);
+  const checkedOffline = demoteOfflineCategory(demotedEditorial, autoKind, title, summary, fallbackCat);
+  const routedCategory = categoryForSource(sourceId, checkedOffline, hints);
   const autoCategory: Category = isCategory(routedCategory) ? routedCategory : "other";
 
   const manual = input.manualOverride ?? null;
@@ -147,18 +162,18 @@ export function finalizeItemClassification(
   let status = baseStatus;
 
   if (input.evaluateReview && aiKeep !== null) {
-    const evidence = readEvidence({
-      title,
-      summary,
-      url,
-      sourceId,
-      category,
-      obtain,
-      isFree: input.isFree,
-      price: input.price,
-      codeCount: codes.length,
-    });
-    if (baseStatus === "active") {
+    if (baseStatus === "active" || baseStatus === "review") {
+      const evidence = readEvidence({
+        title,
+        summary,
+        url,
+        sourceId,
+        category,
+        obtain,
+        isFree: input.isFree,
+        price: input.price,
+        codeCount: codes.length,
+      });
       needsReview = shouldQueueForReview({
         keep: aiKeep,
         kind,
@@ -166,16 +181,11 @@ export function finalizeItemClassification(
         hasManualOverride,
         evidence,
       });
-      if (needsReview) status = "review";
-    } else if (baseStatus === "review") {
-      needsReview = shouldQueueForReview({
-        keep: aiKeep,
-        kind,
-        status: "active",
-        hasManualOverride,
-        evidence,
-      });
-      if (!needsReview) status = aiKeep ? "active" : "ignored";
+      if (baseStatus === "active" && needsReview) {
+        status = "review";
+      } else if (baseStatus === "review" && !needsReview) {
+        status = aiKeep ? "active" : "ignored";
+      }
     }
   } else if (baseStatus === "review" || baseStatus === "ignored") {
     status = baseStatus;

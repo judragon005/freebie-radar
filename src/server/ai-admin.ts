@@ -1,6 +1,6 @@
 import { all, get, run } from "./db.ts";
 import { enrichItem, isCategory } from "./enrich/index.ts";
-import { finalizeItemClassification } from "./enrich/finalize.ts";
+import { finalizeItemClassification, parseStoredAi } from "./enrich/finalize.ts";
 import { guessObtain } from "./enrich/obtain.ts";
 import { isBlocked, loadActiveBlockRules } from "./enrich/blocklist.ts";
 import { extractPrice } from "./enrich/pricing.ts";
@@ -21,37 +21,39 @@ import {
   type AiSettings,
 } from "./enrich/ai-settings.ts";
 
-function updateAi(
-  id: number,
-  ai: string | null,
-  keep: number,
-  baseScore: number,
-  score: number,
-  category: string | null,
-  obtain: string | null,
-  kind: string,
-  quality: number | null,
-  price: number | null,
-  isFree: boolean,
-  tags: string,
-  status: string,
-): void {
+type UpdateAiInput = {
+  id: number;
+  ai: string | null;
+  keep: number;
+  baseScore: number;
+  score: number;
+  category: string | null;
+  obtain: string | null;
+  kind: string;
+  quality: number | null;
+  price: number | null;
+  isFree: boolean;
+  tags: string;
+  status: string;
+};
+
+function updateAi(input: UpdateAiInput): void {
   run(
     "UPDATE items SET ai = ?, ai_keep = ?, base_score = ?, score = ?, category = ?, obtain = ?, kind = ?, ai_quality = COALESCE(?, ai_quality), ai_reviewed_at = ?, price = ?, is_free = ?, tags = ?, status = ? WHERE id = ?",
-    ai,
-    keep,
-    baseScore,
-    score,
-    category,
-    obtain,
-    kind,
-    quality,
+    input.ai,
+    input.keep,
+    input.baseScore,
+    input.score,
+    input.category,
+    input.obtain,
+    input.kind,
+    input.quality,
     new Date().toISOString(),
-    price,
-    isFree ? 1 : 0,
-    tags,
-    status,
-    id,
+    input.price,
+    input.isFree ? 1 : 0,
+    input.tags,
+    input.status,
+    input.id,
   );
 }
 
@@ -311,21 +313,21 @@ let rejected = 0;
         const mergedTags = JSON.stringify(
           [...new Set([...normalizeAiTags(v.tags), ...(Array.isArray(curTags) ? curTags : [])])].slice(0, 8),
         );
-        updateAi(
-          row.id,
-          finalized.aiJson,
-          effectiveKeep ? 1 : 0,
+        updateAi({
+          id: row.id,
+          ai: finalized.aiJson,
+          keep: effectiveKeep ? 1 : 0,
           baseScore,
-          finalized.score,
-          finalized.category,
-          finalized.obtain,
-          finalized.kind,
-          finalized.aiQuality,
-          effectivePrice,
-          effectiveIsFree,
-          mergedTags,
-          finalized.status,
-        );
+          score: finalized.score,
+          category: finalized.category,
+          obtain: finalized.obtain,
+          kind: finalized.kind,
+          quality: finalized.aiQuality,
+          price: effectivePrice,
+          isFree: effectiveIsFree,
+          tags: mergedTags,
+          status: finalized.status,
+        });
       }
     }
     finishAiJob(jobId, {
@@ -417,21 +419,9 @@ export function reclassifyStoredItems(scope: "other" | "all" = "other", options:
     );
     if (!e) continue;
     // AI 审核给出的分类优先：规则以前只用它算 kind，落库却存了关键词结果，导致 AI 判对的分类被丢掉
-    let aiCategory: string | null = null;
-    let aiKind: string | null = null;
-    let parsedAiObj: Record<string, unknown> | null = null;
-    if (r.ai) {
-      try {
-        const parsed: unknown = JSON.parse(r.ai);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          parsedAiObj = parsed as Record<string, unknown>;
-          if (isCategory(parsedAiObj.category)) aiCategory = parsedAiObj.category;
-          if (typeof parsedAiObj.kind === "string") aiKind = parsedAiObj.kind;
-        }
-      } catch {
-        aiCategory = null;
-      }
-    }
+    const parsedAiObj = parseStoredAi(r.ai);
+    const aiCategory: string | null = parsedAiObj && isCategory(parsedAiObj.category) ? parsedAiObj.category : null;
+    const aiKind: string | null = parsedAiObj && typeof parsedAiObj.kind === "string" ? parsedAiObj.kind : null;
     // 已人工/AI 审核过的非 other 条目不随意覆盖其分类，只修复 other / 误判成 news 的 VPS 帖子 / 非权威源的 news
     const catWasLegacyNews = (r.category === "news" || r.category === "headline") && e.category === "vps";
     const proposedCat: string | null =
@@ -440,6 +430,12 @@ export function reclassifyStoredItems(scope: "other" | "all" = "other", options:
     const proposedKind = options.forceAutomatic ? aiKind ?? e.kind : r.ai_keep === null ? e.kind : (r.kind ?? e.kind);
     const proposedObtain: string | null = r.ai_keep === null ? e.obtain : r.obtain ?? e.obtain;
     const manual = getManualClassification(r.id);
+    const storedAiKeep =
+      r.ai_keep !== null
+        ? r.ai_keep === 1
+        : typeof parsedAiObj?.keep === "boolean"
+          ? parsedAiObj.keep
+          : null;
     const finalized = finalizeItemClassification({
       title: r.title,
       summary: r.summary ?? "",
@@ -455,7 +451,7 @@ export function reclassifyStoredItems(scope: "other" | "all" = "other", options:
       fallbackCategory: e.category,
       proposedKind,
       proposedObtain,
-      aiKeep: r.ai_keep === null ? null : r.ai_keep === 1,
+      aiKeep: storedAiKeep,
       aiQuality: r.ai_quality,
       aiPayload: parsedAiObj,
       evaluateReview: false,
@@ -467,18 +463,21 @@ export function reclassifyStoredItems(scope: "other" | "all" = "other", options:
     const nextKind = finalized.kind;
     const nextObtain = finalized.obtain;
     const nextScore = finalized.score;
+    const nextAiKeep = finalized.aiKeep === null ? null : (finalized.aiKeep ? 1 : 0);
 
     const autoAiChanged = Boolean(
       parsedAiObj &&
       (finalized.autoCategory !== parsedAiObj.category ||
         finalized.autoKind !== parsedAiObj.kind ||
-        finalized.autoObtain !== parsedAiObj.obtain),
+        finalized.autoObtain !== parsedAiObj.obtain ||
+        (finalized.aiKeep !== null && finalized.aiKeep !== parsedAiObj.keep)),
     );
     if (
       nextCat !== r.category ||
       nextKind !== r.kind ||
       nextObtain !== r.obtain ||
       nextScore !== r.score ||
+      nextAiKeep !== r.ai_keep ||
       e.price !== r.price ||
       Number(e.isFree) !== r.is_free ||
       e.baseScore !== (r.base_score ?? null) ||
@@ -506,13 +505,14 @@ export function reclassifyStoredItems(scope: "other" | "all" = "other", options:
         );
       }
       if (!options.dryRun) run(
-        "UPDATE items SET category = ?, kind = ?, obtain = ?, base_score = ?, score = ?, ai = ?, price = ?, is_free = ? WHERE id = ?",
+        "UPDATE items SET category = ?, kind = ?, obtain = ?, base_score = ?, score = ?, ai = ?, ai_keep = COALESCE(?, ai_keep), price = ?, is_free = ? WHERE id = ?",
         nextCat,
         nextKind,
         nextObtain,
         e.baseScore,
         nextScore,
         ai,
+        nextAiKeep,
         e.price,
         e.isFree ? 1 : 0,
         r.id,

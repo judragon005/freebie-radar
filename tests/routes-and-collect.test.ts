@@ -843,8 +843,7 @@ test("细粒度分类扩展、分频道统计 /api/stats 与零Token重分类 /a
   assert.equal(enrichItem({ externalId: "d2", url: "https://ex.com/2", title: "Linux 内核 CVE-2026-1234 高危漏洞安全公告", publishedAt: now }, "rss-hnrss")?.category, "security");
   assert.equal(enrichItem({ externalId: "d3", url: "https://ex.com/3", title: "软路由（旁路由）NAS 硬件选型评测", publishedAt: now }, "tg-cn-deals")?.category, "hardware");
   assert.equal(enrichItem({ externalId: "d4", url: "https://ex.com/4", title: "Audiobooks & eBooks for the week", publishedAt: now }, "rss-reddit-efreebies")?.category, "edu");
-  // 免费领话费/实物属于「实物福利（offline）」（经 demoteEditorialGoods 统一收口）
-  assert.equal(enrichItem({ externalId: "d5", url: "https://ex.com/5", title: "20261110 移动领 1-9 元话费", publishedAt: now }, "v2ex-deals")?.category, "offline");
+  assert.equal(enrichItem({ externalId: "d5", url: "https://ex.com/5", title: "20261110 移动领 1-9 元话费", publishedAt: now }, "v2ex-deals")?.category, "goods");
   assert.equal(guessObtain("The FREE Hellraiser: Revival demo is now available on consoles!"), "trial");
 
   // 分频道 /api/stats（排除 noise，仅统计当前频道有效分布）+ 零Token重分类
@@ -869,7 +868,7 @@ test("细粒度分类扩展、分频道统计 /api/stats 与零Token重分类 /a
   // 真福利频道统计不应包含 info 或 noise
   const freeStatsRes = await app.request("/api/stats?kind=freebie&aiOnly=1");
   const freeStats = (await freeStatsRes.json()) as { byCategory: { category: string; n: number }[] };
-  assert.ok(freeStats.byCategory.some((c) => c.category === "offline" && c.n === 1));
+  assert.ok(freeStats.byCategory.some((c) => c.category === "goods" && c.n === 1));
   assert.ok(!freeStats.byCategory.some((c) => c.category === "security"));
 });
 

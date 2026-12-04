@@ -493,3 +493,92 @@ test("跨路徑一致性：同一筆 Item 經 enrichItem / persist / reclassifyS
   )!;
   assert.deepEqual({ ...afterCli }, { category: enriched.category, kind: enriched.kind, obtain: enriched.obtain });
 });
+
+test("回歸：ai_keep 與 items.ai.keep 在 persist / reclassifyStoredItems / reclassifyAllItems 同步收斂（不分裂）", async () => {
+  const { reclassifyAllItems } = await import("../src/server/cli.ts");
+  const now = new Date().toISOString();
+  const noiseAi = JSON.stringify({ keep: false, kind: "noise", category: "software", obtain: "free", quality: 1 });
+
+  run("DELETE FROM items");
+  // 模擬歷史分裂：items.ai 已記錄 keep=false/kind=noise，但攤平欄位 ai_keep 為 NULL
+  run(
+    `INSERT INTO items (source_id, external_id, url, url_key, title, summary, category, kind, score, base_score, is_free, obtain, ai_keep, ai, status, published_at, first_seen_at, last_seen_at)
+     VALUES
+       ('v2ex-deals', 'noise-sync-persist', 'https://example.com/noise-sync-persist', 'example.com/noise-sync-persist', '请问哪里买便宜软件', '', 'software', 'noise', 60, 60, 1, 'free', NULL, ?, 'active', ?, ?, ?),
+       ('v2ex-deals', 'noise-sync-reclass', 'https://example.com/noise-sync-reclass', 'example.com/noise-sync-reclass', '请问哪里买便宜软件', '', 'software', 'noise', 60, 60, 1, 'free', NULL, ?, 'active', ?, ?, ?),
+       ('v2ex-deals', 'noise-sync-cli', 'https://example.com/noise-sync-cli', 'example.com/noise-sync-cli', '请问哪里买便宜软件', '', 'software', 'noise', 60, 60, 1, 'free', NULL, ?, 'active', ?, ?, ?)`,
+    noiseAi, now, now, now,
+    noiseAi, now, now, now,
+    noiseAi, now, now, now,
+  );
+  const reclassId = get<{ id: number }>("SELECT id FROM items WHERE external_id = 'noise-sync-reclass'")!.id;
+
+  // 1. persist 更新分支（不帶新 verdict）
+  persist(
+    "v2ex-deals",
+    [
+      {
+        externalId: "noise-sync-persist",
+        url: "https://example.com/noise-sync-persist",
+        title: "请问哪里买便宜软件",
+        summary: "",
+        publishedAt: now,
+      },
+    ],
+    null,
+  );
+  const pRow = get<{ kind: string; ai_keep: number | null; ai: string }>(
+    "SELECT kind, ai_keep, ai FROM items WHERE external_id = 'noise-sync-persist'",
+  )!;
+  assert.equal(pRow.kind, "noise");
+  assert.equal(pRow.ai_keep, 0, "persist 更新分支必須同步將 ai_keep 收斂為 0");
+  assert.equal(JSON.parse(pRow.ai).keep, false, "persist 更新分支 items.ai.keep 必須為 false");
+
+  // 2. reclassifyStoredItems
+  reclassifyStoredItems("all", { itemId: reclassId });
+  const rRow = get<{ kind: string; ai_keep: number | null; ai: string }>(
+    "SELECT kind, ai_keep, ai FROM items WHERE id = ?",
+    reclassId,
+  )!;
+  assert.equal(rRow.kind, "noise");
+  assert.equal(rRow.ai_keep, 0, "reclassifyStoredItems 必須同步將 ai_keep 收斂為 0");
+  assert.equal(JSON.parse(rRow.ai).keep, false, "reclassifyStoredItems items.ai.keep 必須為 false");
+
+  // 3. cli reclassifyAllItems
+  reclassifyAllItems();
+  const cRow = get<{ kind: string; ai_keep: number | null; ai: string }>(
+    "SELECT kind, ai_keep, ai FROM items WHERE external_id = 'noise-sync-cli'",
+  )!;
+  assert.equal(cRow.kind, "noise");
+  assert.equal(cRow.ai_keep, 0, "reclassifyAllItems 必須同步將 ai_keep 收斂為 0");
+  assert.equal(JSON.parse(cRow.ai).keep, false, "reclassifyAllItems items.ai.keep 必須為 false");
+});
+
+test("回歸：enrichItem 與 persist 保留 raw.kindHint（不被靜默丟棄）", () => {
+  const now = new Date().toISOString();
+  const baseItem = {
+    externalId: "raw-kind-hint-1",
+    url: "https://example.com/raw-kind-hint-1",
+    title: "亚太地区数字经济合作峰会在沪举行",
+    summary: "多国代表围绕跨境数据治理展开交流",
+    publishedAt: now,
+  };
+
+  // 無 kindHint 時，非權威新聞源預設落為 info
+  const withoutHint = enrichItem(baseItem, "rss-meta-appinn");
+  assert.ok(withoutHint);
+  assert.equal(withoutHint.kind, "info");
+
+  // 帶 raw.kindHint="news" 時，enrichItem 與 persist 均應保留 news
+  const withHint = { ...baseItem, kindHint: "news" as const };
+  const enriched = enrichItem(withHint, "rss-meta-appinn");
+  assert.ok(enriched);
+  assert.equal(enriched.kind, "news", "enrichItem 必須尊重 raw.kindHint");
+
+  run("DELETE FROM items WHERE external_id = 'raw-kind-hint-1'");
+  persist("rss-meta-appinn", [withHint], null);
+  const stored = get<{ kind: string }>(
+    "SELECT kind FROM items WHERE source_id = 'rss-meta-appinn' AND external_id = 'raw-kind-hint-1'",
+  );
+  assert.equal(stored?.kind, "news", "persist 入庫必須保留 raw.kindHint");
+});

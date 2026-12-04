@@ -468,8 +468,10 @@ async function dispatchForUser(user: ActiveUser, sourceId: string, fresh: FreshI
   const plan = planInstant(instant.length, s, used);
   const picked = instant.slice(0, plan.send);
   const overflow = instant.slice(plan.send);
-  for (const o of overflow) {
-    recordDelivery(user.userId, o.it.id, "queued", null, o.reason, o.route?.name ?? null);
+  if (s.batchIntervalMin > 0) {
+    for (const o of overflow) {
+      recordDelivery(user.userId, o.it.id, "queued", null, o.reason, o.route?.name ?? null);
+    }
   }
 
   let sent = 0;
@@ -975,7 +977,7 @@ export function previewUserPush(userId: number, limit = 6): {
     const route = hasRoutes ? matchPushRoute(item, s.routes) : null;
     if (hasRoutes && !route) { rejectedBy.route = (rejectedBy.route ?? 0) + 1; continue; }
     const d = decide(item, s, subHits, route);
-    const batchable = canEnterBatch(item, s, d);
+    const batchable = s.batchIntervalMin > 0 && canEnterBatch(item, s, d);
     if (!d.push && !batchable) {
       rejectedBy.lowScore = (rejectedBy.lowScore ?? 0) + 1;
       continue;

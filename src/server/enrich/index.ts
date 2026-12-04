@@ -288,7 +288,7 @@ export function classify(
 export function isOfflineWorthy(title: string, summary: string, kind: string | null): boolean {
   if (kind !== "freebie") return false;
   const text = `${title} ${summary}`;
-  if (!OFFLINE_CLAIM_RE.test(text) && !contentSignals(title, summary).claim) return false;
+  if (!OFFLINE_CLAIM_RE.test(text)) return false;
   if (OFFLINE_EXCLUDE_RE.test(text)) return false;
   // 全英文的海外本地促销对中文站没有意义
   if ((text.match(/[\u4e00-\u9fff]/g) ?? []).length < 2) return false;
@@ -654,7 +654,7 @@ export function enrichItem(
     hints,
     proposedCategory: category,
     fallbackCategory,
-    proposedKind: preKind,
+    kindHint: raw.kindHint ?? hints?.kindHint ?? null,
     proposedObtain: ruleObtain,
     aiKeep: null,
   });
