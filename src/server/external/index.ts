@@ -12,6 +12,7 @@ import { config } from "../config.ts";
 import { all, run } from "../db.ts";
 import { urlKey } from "../enrich/normalize.ts";
 import { createHttp } from "../http.ts";
+import { resolveVisibility, visibilitySql, withActiveOnly, type VisibilityPolicy } from "../visibility.ts";
 import { createGenericProvider } from "./generic.ts";
 import { CATALOG, findCatalogEntry, type CatalogEntry } from "./catalog.ts";
 import { pansouProvider } from "./pansou.ts";
@@ -102,11 +103,13 @@ function readCache(provider: string, qKey: string): { hits: ExternalHit[]; fetch
 
 function writeCache(provider: string, qKey: string, hits: ExternalHit[]): void {
   try {
+    // 共享缓存永不落库视图相关的 existingItemId，每次读取均按当前访问者可见性现算
+    const sanitized = hits.map(({ existingItemId: _omit, ...rest }) => rest);
     run(
       "INSERT OR REPLACE INTO external_cache (provider, q_key, hits, fetched_at) VALUES (?, ?, ?, ?)",
       provider,
       qKey,
-      JSON.stringify(hits),
+      JSON.stringify(sanitized),
       new Date().toISOString(),
     );
   } catch {
@@ -114,14 +117,20 @@ function writeCache(provider: string, qKey: string, hits: ExternalHit[]): void {
   }
 }
 
-/** 外部链接命中库内条目时回填 id —— 这是两条通路唯一允许的交叉点。 */
-function attachExisting(hits: ExternalHit[]): number {
+/** 外部链接命中库内条目时回填 id —— 这是两条通路唯一允许的交叉点（严格受当前视角可见性约束）。 */
+function attachExisting(hits: ExternalHit[], visibility?: VisibilityPolicy): number {
+  for (const hit of hits) hit.existingItemId = null;
   const keys = hits.map((h) => urlKey(h.url)).filter((k) => k.length >= 6);
   if (!keys.length) return 0;
   const uniq = [...new Set(keys)];
   const marks = uniq.map(() => "?").join(",");
+  const effectiveVis = visibility
+    ? withActiveOnly(visibility)
+    : resolveVisibility({ publicMode: false, userId: null, requireActiveOnly: true });
+  const { where: visWhere, params: visParams } = visibilitySql(effectiveVis);
   const rows = all<{ id: number; url_key: string }>(
-    `SELECT id, url_key FROM items WHERE status = 'active' AND url_key IN (${marks})`,
+    `SELECT id, url_key FROM items WHERE ${visWhere.join(" AND ")} AND url_key IN (${marks})`,
+    ...visParams,
     ...uniq,
   );
   if (!rows.length) return 0;
@@ -163,6 +172,7 @@ export async function searchExternal(
     skipCache?: boolean;
     deadlineMs?: number;
     signal?: AbortSignal;
+    visibility?: VisibilityPolicy;
   },
   emit: (ev: ExternalEvent) => Promise<void> | void,
 ): Promise<void> {
@@ -203,7 +213,7 @@ export async function searchExternal(
         let status: ProviderStatus;
         const cached = opts.skipCache ? null : readCache(provider.id, qKey);
         if (cached) {
-          const existing = attachExisting(cached.hits);
+          const existing = attachExisting(cached.hits, opts.visibility);
           hitCount += cached.hits.length;
           existingCount += existing;
           if (!opts.signal?.aborted) {
@@ -243,8 +253,8 @@ export async function searchExternal(
             deadlineController.signal,
           );
           const trimmed = hits.slice(0, perProvider);
-          const existing = attachExisting(trimmed);
           writeCache(provider.id, qKey, trimmed);
+          const existing = attachExisting(trimmed, opts.visibility);
           hitCount += trimmed.length;
           existingCount += existing;
           status = {
