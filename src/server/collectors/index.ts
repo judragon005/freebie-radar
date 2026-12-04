@@ -19,6 +19,7 @@ setPostReviewHandler(async (sourceId, ids) => {
   return n;
 });
 import { createHttp, type HttpClient } from "../http.ts";
+import { validateEgressUrl } from "../egress-guard.ts";
 import { mockCollector } from "./mock.ts";
 import { linuxdoCollector } from "./linuxdo.ts";
 import { v2exCollector } from "./v2ex.ts";
@@ -851,9 +852,15 @@ export async function runSource(
   const collector = BY_KIND.get(source.kind);
   if (!collector) throw new Error(`no collector registered for kind: ${source.kind}`);
 
+  const isCustomRss = source.kind === "rss" && !BUILTIN_SOURCE_IDS.has(sourceId);
   const http =
     options.http ??
-    createHttp({ proxy: config.httpsProxy || config.httpProxy, timeoutMs: config.fetchTimeoutMs, gapMs: config.minRequestGapMs });
+    createHttp({
+      proxy: config.httpsProxy || config.httpProxy,
+      timeoutMs: config.fetchTimeoutMs,
+      gapMs: config.minRequestGapMs,
+      egressGuard: isCustomRss,
+    });
   const maxItems = options.maxItems ?? config.maxItemsPerRun;
 
   const startedAt = new Date().toISOString();
@@ -879,6 +886,7 @@ export async function runSource(
       cursor: source.cursor,
       maxItems,
       http,
+      egressGuarded: isCustomRss,
       log: (m) => log(`[${sourceId}] ${m}`),
     });
     fetched = result.items.length;
@@ -967,8 +975,10 @@ export function addCustomRssSource(input: {
   fixedCategory?: string;
 }): string {
   const cleanUrl = input.url.trim();
+  validateEgressUrl(cleanUrl);
   const slug = (input.id || input.name).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 32);
-  const id = slug.startsWith("rss-") ? slug : "rss-" + (slug || Date.now());
+  let id = slug.startsWith("rss-") ? slug : "rss-" + (slug || Date.now());
+  if (BUILTIN_SOURCE_IDS.has(id)) id = `${id.slice(0, 24)}-custom-${Date.now().toString(36)}`;
   const feedId = id.replace(/^rss-/, "");
   const feed: Record<string, unknown> = { id: feedId, url: cleanUrl, limit: 30 };
   if (input.categoryHint?.trim()) feed.categoryHint = input.categoryHint.trim();

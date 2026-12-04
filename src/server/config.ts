@@ -152,6 +152,14 @@ export const config = {
   rateLimitEnabled: bool("RATE_LIMIT_ENABLED", true),
   /** 仅 selfhost 可显式允许内网 Webhook，公开站始终禁止。 */
   webhookAllowPrivate: bool("WEBHOOK_ALLOW_PRIVATE", false),
+  /**
+   * 仅由服务器环境变量声明的内网出口白名单（逗号分隔 `host` 或 `host:port`），
+   * 不可经 Web UI 或数据库 settings 改写；命中后允许直连并自动绕过 HTTP(S)_PROXY。
+   */
+  privateEgressHosts: str("PRIVATE_EGRESS_HOSTS")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean),
 } as const;
 
 /**

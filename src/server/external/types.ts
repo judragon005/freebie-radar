@@ -58,10 +58,25 @@ export function pickStr(v: unknown, max = 400): string {
   return s.length > max ? s.slice(0, max) : s;
 }
 
-/** 只放行 http(s) 与 magnet/ed2k（网盘源会直接给磁力链），挡掉 javascript:/data: 这类可执行入口 */
-export function safeUrl(v: unknown): string {
+/** 仅用于外呼请求或图片拉取：严格只放行无凭据的 http(s) 协议，绝不放行 magnet:/ed2k:/file:。 */
+export function safeOutboundUrl(v: unknown): string {
   const s = pickStr(v, 2048);
   if (!s) return "";
+  try {
+    const u = new URL(s);
+    const ok = (u.protocol === "http:" || u.protocol === "https:") && !u.username && !u.password;
+    return ok ? s : "";
+  } catch {
+    return "";
+  }
+}
+
+/** 仅用于 External Hit（外部命中）展示链接：放行 http(s) 与 magnet/ed2k，挡掉 javascript:/data:/file:。 */
+export function safeHitUrl(v: unknown): string {
+  const s = pickStr(v, 2048);
+  if (!s) return "";
+  // ed2k://|file|...| 含管道符，WHATWG URL 构造器会将其视作非法 host，需独立按协议放行
+  if (/^ed2k:\/\/[^\x00-\x1f\x7f<>"]+$/i.test(s)) return s;
   try {
     const u = new URL(s);
     // 用原串而非 u.toString()：URL 规范化会改写 magnet/ed2k 的参数顺序，破坏客户端识别
@@ -71,3 +86,6 @@ export function safeUrl(v: unknown): string {
     return "";
   }
 }
+
+/** 兼容别名：等价于 safeHitUrl（供展示链接使用；外呼请求请务必用 safeOutboundUrl）。 */
+export const safeUrl = safeHitUrl;

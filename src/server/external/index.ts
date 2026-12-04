@@ -228,6 +228,7 @@ export async function searchExternal(
             timeoutMs: effectiveTimeout,
             gapMs: 0,
             signal: deadlineController.signal,
+            egressGuard: true,
           });
           const hits = await raceWithSignal(
             provider.search({
@@ -465,7 +466,7 @@ export async function testProvider(id: string): Promise<{ ok: boolean; hits: num
   const timeoutMs = Number(cfg.timeoutMs ?? provider.defaults?.timeoutMs ?? 12_000) || 12_000;
   const started = Date.now();
   try {
-    const http = createHttp({ proxy: config.httpsProxy || config.httpProxy, timeoutMs, gapMs: 0 });
+    const http = createHttp({ proxy: config.httpsProxy || config.httpProxy, timeoutMs, gapMs: 0, egressGuard: true });
     const hits = await provider.search({
       query: pickStr(cfg.testQuery) || "test",
       limit: 5,

@@ -36,6 +36,8 @@ export type CollectContext = {
   cursor: string | null;
   maxItems: number;
   http: HttpClient;
+  /** 仅非内置自定义 RSS 源置 true，禁止通过 FlareSolverr 等旁路绕过出口安全守卫 */
+  egressGuarded?: boolean;
   log: (message: string) => void;
 };
 
