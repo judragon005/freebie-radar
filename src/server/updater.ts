@@ -53,7 +53,7 @@ async function detectRuntimeMode(): Promise<RuntimeMode> {
   return "docker-readonly";
 }
 
-export async function getBuildInfo(): Promise<BuildInfo> {
+async function loadBuildInfo(): Promise<BuildInfo> {
   const runtimeMode = await detectRuntimeMode();
   const version = readPackageVersion();
   if (runtimeMode === "git") {
@@ -82,6 +82,42 @@ export async function getBuildInfo(): Promise<BuildInfo> {
     runtimeMode,
     repo: config.appRepo,
   };
+}
+
+const BUILD_INFO_TTL_MS = 60_000;
+
+type BuildInfoDeps = {
+  now: () => number;
+  loader: () => Promise<BuildInfo>;
+};
+
+let buildInfoCache: { value: BuildInfo; expiresAt: number } | null = null;
+let buildInfoDeps: BuildInfoDeps = {
+  now: () => Date.now(),
+  loader: loadBuildInfo,
+};
+
+function invalidateBuildInfoCache(): void {
+  buildInfoCache = null;
+}
+
+export function resetBuildInfoCacheForTest(overrides?: Partial<BuildInfoDeps>): void {
+  buildInfoCache = null;
+  buildInfoDeps = {
+    now: overrides?.now ?? (() => Date.now()),
+    loader: overrides?.loader ?? loadBuildInfo,
+  };
+  currentJob = null;
+}
+
+export async function getBuildInfo(): Promise<BuildInfo> {
+  const now = buildInfoDeps.now();
+  if (buildInfoCache && now < buildInfoCache.expiresAt) {
+    return buildInfoCache.value;
+  }
+  const value = await buildInfoDeps.loader();
+  buildInfoCache = { value, expiresAt: buildInfoDeps.now() + BUILD_INFO_TTL_MS };
+  return value;
 }
 
 export type UpdateCommit = {
@@ -353,6 +389,7 @@ async function gitUpdate(job: UpdateJob): Promise<void> {
 
     job.status = "done";
     job.finishedAt = new Date().toISOString();
+    invalidateBuildInfoCache();
     append(job, "更新完成，准备重启进程…");
     scheduleRestart(job);
   } catch (err) {
@@ -382,6 +419,7 @@ async function webhookUpdate(job: UpdateJob): Promise<void> {
     s.status = "done";
     job.status = "done";
     job.finishedAt = new Date().toISOString();
+    invalidateBuildInfoCache();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     job.status = "failed";
