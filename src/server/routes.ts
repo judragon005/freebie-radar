@@ -2,7 +2,7 @@ import type { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import { catalogWithStatus, deleteProvider, exportAllProviders, exportProvider, importProviders, installCatalogEntry, listProviderRows, saveProvider, searchExternal, testProvider } from "./external/index.ts";
 import { all, get, run, tx, dbRevision, type SqlValue } from "./db.ts";
-import { registerSecurity, registerPublicCache, limitUserAction, adminHostAllowed } from "./security.ts";
+import { registerSecurity, registerPublicCache, limitUserAction, adminHostAllowed, clientAddress, ConcurrencyPool } from "./security.ts";
 import { reconcileSourceCategory, getSourceHints, getManualClassification } from "./source-settings.ts";
 import { getClassificationSettings, saveClassificationSettings } from "./classification-settings.ts";
 import { contentSignals } from "./enrich/evidence.ts";
@@ -673,22 +673,26 @@ let warnedAdminLocked = false;
  * 外部检索会外呼第三方，按客户端做滑动窗口硬上限：
  * 登录用户 20 次/分钟，访客 8 次/分钟（访客只能按 IP 归并，反代下可能共用，宁可紧一点）。
  */
-const externalQuota = new Map<string, number[]>();
-function takeExternalQuota(key: string, limit: number, windowMs = 60_000): number {
-  const now = Date.now();
-  const hits = (externalQuota.get(key) ?? []).filter((t) => now - t < windowMs);
-  if (hits.length >= limit) {
+function createExternalQuota() {
+  const externalQuota = new Map<string, number[]>();
+  return function takeExternalQuota(key: string, limit: number, windowMs = 60_000): number {
+    const now = Date.now();
+    const hits = (externalQuota.get(key) ?? []).filter((t) => now - t < windowMs);
+    if (hits.length >= limit) {
+      externalQuota.set(key, hits);
+      return Math.max(1, Math.ceil((windowMs - (now - (hits[0] ?? now))) / 1000));
+    }
+    hits.push(now);
     externalQuota.set(key, hits);
-    return Math.max(1, Math.ceil((windowMs - (now - (hits[0] ?? now))) / 1000));
-  }
-  hits.push(now);
-  externalQuota.set(key, hits);
-  if (externalQuota.size > 2000) externalQuota.clear();
-  return 0;
+    if (externalQuota.size > 2000) externalQuota.clear();
+    return 0;
+  };
 }
 
 export function registerApi(app: Hono) {
   registerSecurity(app);
+  const takeExternalQuota = createExternalQuota();
+  const externalSsePool = new ConcurrencyPool(6, 2);
   /**
    * 鉴权分层（顺序即优先级）：
    *   1. 采集回传：独立 INGEST_TOKEN，自己校验
@@ -2326,25 +2330,44 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
     if (!q) return c.json({ error: "缺少关键词" }, 400);
     if (q.length > 100) return c.json({ error: "关键词过长（100 字符以内）" }, 400);
     const id = identityOf(c);
-    const ip = (c.req.header("x-forwarded-for") ?? "").split(",")[0]?.trim() || "";
-    const key = id.user ? `u${id.user.id}` : ip || "anon";
+    const addr = clientAddress(c);
+    const key = id.user ? `u${id.user.id}` : `ip:${addr}`;
     const wait = takeExternalQuota(key, id.user ? 20 : 8);
     if (wait) {
       c.header("Retry-After", String(wait));
       return c.json({ error: `外部检索过于频繁，请 ${wait} 秒后重试`, retryAfter: wait }, 429);
     }
+    const releaseSse = externalSsePool.acquire(addr);
+    if (!releaseSse) {
+      c.header("Retry-After", "5");
+      return c.json({ error: "外部检索并发已达上限，请稍后重试", retryAfter: 5 }, 429);
+    }
     const providerIds = (c.req.query("providers") ?? "").split(",").map((s) => s.trim()).filter(Boolean);
     const skipCache = c.req.query("refresh") === "1";
     return streamSSE(c, async (sse) => {
+      const ac = new AbortController();
+      const abortAll = () => {
+        if (!ac.signal.aborted) ac.abort(new Error("客户端已断开"));
+        releaseSse();
+      };
+      const reqSignal = c.req.raw.signal;
+      if (reqSignal?.aborted) abortAll();
+      else reqSignal?.addEventListener("abort", abortAll, { once: true });
+      sse.onAbort(abortAll);
       try {
-        await searchExternal({ query: q, limit: 80, providerIds, skipCache }, async (ev) => {
-          await sse.writeSSE({ data: JSON.stringify(ev) });
+        await searchExternal({ query: q, limit: 80, providerIds, skipCache, signal: ac.signal }, async (ev) => {
+          if (!sse.aborted && !ac.signal.aborted) await sse.writeSSE({ data: JSON.stringify(ev) });
         });
       } catch (err) {
-        await sse.writeSSE({
-          event: "error",
-          data: JSON.stringify({ error: err instanceof Error ? err.message : String(err) }),
-        });
+        if (!sse.aborted && !ac.signal.aborted) {
+          await sse.writeSSE({
+            event: "error",
+            data: JSON.stringify({ error: err instanceof Error ? err.message : String(err) }),
+          });
+        }
+      } finally {
+        reqSignal?.removeEventListener("abort", abortAll);
+        releaseSse();
       }
     });
   });

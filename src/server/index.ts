@@ -151,7 +151,8 @@ const server = serve({ fetch: app.fetch, port: config.port, hostname: config.hos
   console.log(`[radar] listening on http://${config.host}:${info.port}`);
 });
 if (server instanceof HttpServer) {
-  server.requestTimeout = 30_000;
+  // 放宽至 60s，高于外部检索 SSE 的 45s 总体截止时间，避免合法长连接在 30s 被腰斩
+  server.requestTimeout = 60_000;
   server.headersTimeout = 10_000;
   server.keepAliveTimeout = 5_000;
 }

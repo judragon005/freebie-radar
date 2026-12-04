@@ -3,14 +3,22 @@ import { Globe, Loader2, Search, X } from "lucide-react";
 import { ExternalProviderBlock } from "./ExternalHitList.tsx";
 import { t } from "../lib/i18n.ts";
 import { searchUrl } from "../lib/navigation.ts";
-import { useExternalSearch } from "../lib/useExternalSearch.ts";
+import { useExternalSearch, type ExternalDone, type ExternalStatus } from "../lib/useExternalSearch.ts";
 
 type ProviderRow = { id: string; label: string; builtin: boolean; enabled: boolean };
+
+export type SearchPageStateOverride = {
+  statuses: ExternalStatus[];
+  done: ExternalDone | null;
+  error: string | null;
+  running: boolean;
+};
 
 const RECENT_KEY = "radar-external-recent";
 const RECENT_MAX = 8;
 
 function readRecent(): string[] {
+  if (typeof localStorage === "undefined") return [];
   try {
     const raw = JSON.parse(localStorage.getItem(RECENT_KEY) ?? "[]");
     return Array.isArray(raw) ? raw.filter((v): v is string => typeof v === "string").slice(0, RECENT_MAX) : [];
@@ -37,13 +45,16 @@ function pushRecent(word: string): string[] {
 export function SearchPage({
   initialQuery,
   initialSources,
+  searchState,
 }: {
   initialQuery: string;
   initialSources: string[];
+  searchState?: SearchPageStateOverride;
 }) {
   const [input, setInput] = useState(initialQuery);
   const [submitted, setSubmitted] = useState(initialQuery.trim());
   const [sources, setSources] = useState<string[]>(initialSources);
+  const [nonce, setNonce] = useState(0);
   const [providers, setProviders] = useState<ProviderRow[] | null>(null);
   const [recent, setRecent] = useState<string[]>(() => readRecent());
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -60,12 +71,14 @@ export function SearchPage({
   }, [submitted]);
 
   const enabled = useMemo(() => (providers ?? []).filter((p) => p.enabled), [providers]);
-  const { statuses, done, error, running } = useExternalSearch(submitted, { providers: sources });
+  const liveSearch = useExternalSearch(searchState ? "" : submitted, { providers: sources, nonce });
+  const { statuses, done, error, running } = searchState ?? liveSearch;
 
   function submit(next: string, nextSources: string[] = sources) {
     const word = next.trim();
     setSubmitted(word);
     setInput(word);
+    setNonce((n) => n + 1);
     history.replaceState(null, "", searchUrl(location.pathname, location.search, word, nextSources));
   }
 
@@ -167,6 +180,9 @@ export function SearchPage({
           <Loader2 size={12} className="animate-spin text-accent" />
           {t("已完成 {n}/{m} 个源", { n: statuses.length, m: Math.max(done?.providers ?? statuses.length, statuses.length) })}
           {total > 0 ? ` · ${t("{n} 条结果", { n: total })}` : ""}
+        </div>
+      ) : null}
+
       {finished && statuses.length ? (
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-ink-200 pt-2 text-[11px] text-ink-400">
           <span>{t("已完成 {n}/{m} 个源", { n: statuses.length, m: done?.providers ?? statuses.length })}</span>
@@ -180,9 +196,6 @@ export function SearchPage({
           >
             {t("重新查询")}
           </button>
-        </div>
-      ) : null}
-
         </div>
       ) : null}
 
@@ -217,12 +230,18 @@ export function SearchPage({
         </div>
       ) : null}
 
-      {finished && total === 0 && statuses.length > 0 ? (
+      {done !== null && error === null && total === 0 && statuses.length > 0 ? (
         <p className="py-4 text-center text-[12px] text-ink-400">{t("这些源都没有找到这个关键词")}</p>
       ) : null}
 
-      {finished && statuses.length === 0 ? (
-        <p className="py-4 text-center text-[12px] text-red-600">{error || t("外部检索没有可用来源")}</p>
+      {error !== null ? (
+        <p className="py-4 text-center text-[12px] text-red-600">
+          {error || t("外部检索连接中断：可能过于频繁，或外部源当前不可用")}
+        </p>
+      ) : null}
+
+      {done !== null && error === null && statuses.length === 0 ? (
+        <p className="py-4 text-center text-[12px] text-red-600">{t("外部检索没有可用来源")}</p>
       ) : null}
 
       {done && done.existing > 0 ? (

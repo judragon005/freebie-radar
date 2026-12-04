@@ -8,8 +8,15 @@ export function readTab(hash: string): Tab {
   return TABS.includes(value as Tab) ? value as Tab : "feed";
 }
 
-export function tabUrl(pathname: string, search: string, tab: Tab): string {
-  return pathname + search + (tab === "feed" ? "" : "#" + tab);
+export function tabUrl(pathname: string, search: string, tab: Tab, currentHash = ""): string {
+  if (tab === "feed") return pathname + search;
+  if (tab === "search" && readTab(currentHash) === "search") {
+    const qIdx = currentHash.indexOf("?");
+    if (qIdx !== -1 && qIdx < currentHash.length - 1) {
+      return pathname + search + "#search" + currentHash.slice(qIdx);
+    }
+  }
+  return pathname + search + "#" + tab;
 }
 
 /** 搜索页的 URL 状态：?q=关键词&sources=a,b，刷新和分享都要能还原。 */

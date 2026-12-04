@@ -35,6 +35,7 @@ async function tryBase(
   const res = await ctx.http.raw(`${baseUrl}/search?${params.toString()}`, {
     headers: { accept: "application/json" },
     timeoutMs: ctx.timeoutMs,
+    signal: ctx.signal,
   });
   if (res.status === 403) throw new Error("实例未开启 json 输出（settings.yml 的 search.formats 加 json）");
   if (res.status === 429) throw new Error("实例限流（429）");
@@ -90,9 +91,15 @@ export const searxngProvider: ExternalProvider = {
 
     let lastError: Error | null = null;
     for (const base of bases) {
+      if (ctx.signal?.aborted) {
+        throw ctx.signal.reason instanceof Error ? ctx.signal.reason : new Error("外部检索超时");
+      }
       try {
         return await tryBase(ctx, base, categories);
       } catch (err) {
+        if (ctx.signal?.aborted) {
+          throw ctx.signal.reason instanceof Error ? ctx.signal.reason : new Error("外部检索超时");
+        }
         lastError = err instanceof Error ? err : new Error(String(err));
       }
     }

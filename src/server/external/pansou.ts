@@ -61,6 +61,7 @@ export const pansouProvider: ExternalProvider = {
     const res = await ctx.http.raw(endpoint, {
       headers: token ? { authorization: `Bearer ${token}` } : {},
       timeoutMs: ctx.timeoutMs,
+      signal: ctx.signal,
     });
     if (res.status === 401 || res.status === 403) throw new Error(`PanSou 鉴权失败（HTTP ${res.status}），检查 token`);
     if (res.status >= 400) throw new Error(`PanSou HTTP ${res.status}`);
