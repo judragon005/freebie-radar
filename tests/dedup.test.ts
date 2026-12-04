@@ -348,6 +348,55 @@ test("AI 语义去重：canonical 聚类键零成本拦截已推送的同一活�
   );
 });
 
+test("linkCanonicalCluster：合并两个多成员语义主簇时，rootSelf 与 rootTarget 底下全部成员皆重指向最小主根且无孤儿", async () => {
+  const { linkCanonicalCluster, resolveClusterRoot } = await import("../src/server/enrich/ai-dedup.ts");
+  const { all } = await import("../src/server/db.ts");
+  const now = new Date().toISOString();
+  const insert = (id: number, title: string) =>
+    run(
+      `INSERT INTO items (id, source_id, external_id, url, url_key, title, summary, category, kind, score, status,
+                          first_seen_at, last_seen_at, ai_keep)
+       VALUES (?, 'linuxdo-welfare', ?, ?, ?, ?, '', 'media', 'freebie', 80, 'active', ?, ?, 1)`,
+      id,
+      `cluster-ext-${id}`,
+      `https://example.com/cluster/${id}`,
+      `example.com/cluster/${id}`,
+      title,
+      now,
+      now,
+    );
+
+  // 簇 A（root=1001）：1001, 1002；簇 B（root=1010）：1010, 1011, 1012
+  for (const id of [1001, 1002, 1010, 1011, 1012]) {
+    insert(id, `集群测试条目 #${id}`);
+  }
+  linkCanonicalCluster(1002, 1001);
+  linkCanonicalCluster(1011, 1010);
+  linkCanonicalCluster(1012, 1010);
+
+  // 从较大根的成员 1011 合并到较小根的成员 1002（rootSelf=1010 > rootTarget=1001）
+  const mergedRoot = linkCanonicalCluster(1011, 1002);
+  assert.equal(mergedRoot, 1001);
+
+  const rows = all<{ id: number; canonical_id: number | null }>(
+    "SELECT id, canonical_id FROM items WHERE id IN (1001, 1002, 1010, 1011, 1012) ORDER BY id ASC",
+  ).map((r) => ({ id: r.id, canonical_id: r.canonical_id }));
+  assert.deepEqual(
+    rows,
+    [
+      { id: 1001, canonical_id: 1001 },
+      { id: 1002, canonical_id: 1001 },
+      { id: 1010, canonical_id: 1001 },
+      { id: 1011, canonical_id: 1001 },
+      { id: 1012, canonical_id: 1001 },
+    ],
+    "原 rootSelf (1010) 及其既有成员 (1012) 不得残留指向 1010 的孤儿指针",
+  );
+  for (const id of [1001, 1002, 1010, 1011, 1012]) {
+    assert.equal(resolveClusterRoot(id), 1001);
+  }
+});
+
 test("extractMergeKeys：促销话术里的原价不进指纹，中英对报才可能同键", () => {
   assert.deepEqual(
     extractMergeKeys("Epic喜加一，免费领取原价47的面包和年糕"),
@@ -405,4 +454,33 @@ test("TitleDeduper：别名表能把中英两条报道并进同一簇", async ()
     "注入别名表后中英两条应并簇",
   );
   setTitleAliasMap(null);
+});
+
+test("resolveDbMergeKey：多键双语标题写入 title_aliases 后立即刷新内存别名表，同进程 TitleDeduper 无需手动刷新即命中", async () => {
+  const { resolveDbMergeKey } = await import("../src/server/enrich/alias.ts");
+  const { setTitleAliasMap } = await import("../src/server/enrich/dedup.ts");
+
+  setTitleAliasMap(null);
+  try {
+    // 仅传多键双语标题（不传 summary，不走 learnTitleAliases），验证多键分支立即刷新内存别名表
+    const canonical = resolveDbMergeKey("Epic 喜加一：《空洞骑士 Hollow Knight》游戏免费领取");
+    assert.equal(canonical, "hollow knight");
+
+    // 单键查询路径保持一致
+    assert.equal(resolveDbMergeKey("Epic 免费领取《空洞骑士》"), "hollow knight");
+
+    // 同进程内不手动调用 refreshTitleAliasMap()，TitleDeduper 应直接将中英单语报道归入同一簇
+    const entries = [
+      { title: "Hollow Knight is free on Epic Games Store", kind: "freebie", category: "game" },
+      { title: "Epic 免费领取《空洞骑士》", kind: "freebie", category: "game" },
+    ];
+    const deduper = new TitleDeduper(entries, []);
+    assert.equal(
+      deduper.rootOf(entries[0] as never),
+      deduper.rootOf(entries[1] as never),
+      "多键学习后应即时刷新内存别名表，使中英单语报道同簇折叠",
+    );
+  } finally {
+    setTitleAliasMap(null);
+  }
 });

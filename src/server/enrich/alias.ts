@@ -66,6 +66,7 @@ export function resolveDbMergeKey(title: string, summary = ""): string {
       ...keys,
     );
     const canonical = existing[0]?.canonical ?? keys[0]!;
+    let updated = false;
     for (const k of keys) {
       if (k === canonical) continue;
       run(
@@ -74,7 +75,9 @@ export function resolveDbMergeKey(title: string, summary = ""): string {
         canonical,
       );
       run("UPDATE items SET title_key = ? WHERE title_key = ?", canonical, k);
+      updated = true;
     }
+    if (updated) refreshTitleAliasMap();
     return canonical;
   } catch {
     return keys[0]!;
