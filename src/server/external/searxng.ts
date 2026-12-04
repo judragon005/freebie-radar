@@ -1,4 +1,4 @@
-import { pickStr, safeUrl, type ExternalHit, type ExternalProvider } from "./types.ts";
+import { pickStr, safeHitUrl, safeOutboundUrl, type ExternalHit, type ExternalProvider } from "./types.ts";
 
 /**
  * SearXNG（github.com/searxng/searxng）—— 通用网页元搜索兜底。
@@ -30,11 +30,14 @@ async function tryBase(
   baseUrl: string,
   categories: string,
 ): Promise<ExternalHit[]> {
+  const safeBase = safeOutboundUrl(baseUrl);
+  if (!safeBase) throw new Error("SearXNG 实例地址必须是 http(s)");
   const params = new URLSearchParams({ q: ctx.query, format: "json" });
   if (categories) params.set("categories", categories);
-  const res = await ctx.http.raw(`${baseUrl}/search?${params.toString()}`, {
+  const res = await ctx.http.raw(`${safeBase}/search?${params.toString()}`, {
     headers: { accept: "application/json" },
     timeoutMs: ctx.timeoutMs,
+    signal: ctx.signal,
   });
   if (res.status === 403) throw new Error("实例未开启 json 输出（settings.yml 的 search.formats 加 json）");
   if (res.status === 429) throw new Error("实例限流（429）");
@@ -53,7 +56,7 @@ async function tryBase(
   for (const raw of body.results) {
     if (out.length >= ctx.limit) break;
     const item = raw as SxResult;
-    const url = safeUrl(item.url);
+    const url = safeHitUrl(item.url);
     const title = pickStr(item.title, 200);
     if (!url || !title || seen.has(url)) continue;
     seen.add(url);
@@ -62,7 +65,7 @@ async function tryBase(
       title,
       url,
       summary: pickStr(item.content, 160) || null,
-      imageUrl: safeUrl(item.thumbnail) || safeUrl(item.img_src) || null,
+      imageUrl: safeOutboundUrl(item.thumbnail) || safeOutboundUrl(item.img_src) || null,
       tags: engine ? [engine] : [],
       provider: "searxng",
       providerLabel: "SearXNG",
@@ -90,9 +93,15 @@ export const searxngProvider: ExternalProvider = {
 
     let lastError: Error | null = null;
     for (const base of bases) {
+      if (ctx.signal?.aborted) {
+        throw ctx.signal.reason instanceof Error ? ctx.signal.reason : new Error("外部检索超时");
+      }
       try {
         return await tryBase(ctx, base, categories);
       } catch (err) {
+        if (ctx.signal?.aborted) {
+          throw ctx.signal.reason instanceof Error ? ctx.signal.reason : new Error("外部检索超时");
+        }
         lastError = err instanceof Error ? err : new Error(String(err));
       }
     }

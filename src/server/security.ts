@@ -31,6 +31,35 @@ export class WindowLimiter {
   }
 }
 
+/** 独立并发槽位池（用于长连接 SSE 等与短请求隔离的场景）：全局上限 + 单地址上限，release 幂等。 */
+export class ConcurrencyPool {
+  private total = 0;
+  private byKey = new Map<string, number>();
+  private maxTotal: number;
+  private maxPerKey: number;
+
+  constructor(maxTotal: number, maxPerKey: number) {
+    this.maxTotal = maxTotal;
+    this.maxPerKey = maxPerKey;
+  }
+
+  acquire(key: string): (() => void) | null {
+    const current = this.byKey.get(key) ?? 0;
+    if (this.total >= this.maxTotal || current >= this.maxPerKey) return null;
+    this.total += 1;
+    this.byKey.set(key, current + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.total = Math.max(0, this.total - 1);
+      const next = (this.byKey.get(key) ?? 1) - 1;
+      if (next <= 0) this.byKey.delete(key);
+      else this.byKey.set(key, next);
+    };
+  }
+}
+
 const limiter = new WindowLimiter();
 export function clientAddress(c: Context): string {
   if (config.trustProxy) {
@@ -116,6 +145,8 @@ export function registerSecurity(app: Hono): void {
   });
   let inFlight = 0;
   app.use("/api/*", async (c, next) => {
+    // 长连接 SSE 由外部检索路由自身的独立并发池（全站 6 / 单地址 2）管控，避免拖垮全站短请求槽位
+    if (c.req.path === "/api/external/search") return next();
     if (inFlight >= 16) { c.header("Retry-After", "5"); return c.json({ error: "服务繁忙，请稍后重试" }, 429); }
     inFlight += 1;
     try { await next(); } finally { inFlight -= 1; }

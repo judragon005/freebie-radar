@@ -5,7 +5,7 @@ import { test } from "node:test";
 
 process.env.SITE_MODE = "selfhost";
 process.env.WEBHOOK_ALLOW_PRIVATE = "true";
-const { postWebhook } = await import("../src/server/webhook.ts");
+const { postWebhook, validateWebhookUrl, resolveWebhookTarget } = await import("../src/server/webhook.ts");
 
 test("Webhook socket 固定已解析 IP，保留 Host；禁止重定向，不转发校验密钥", async () => {
   const requests: { path: string; host: string; secret: string; body: string }[] = [];
@@ -35,4 +35,20 @@ test("Webhook socket 固定已解析 IP，保留 Host；禁止重定向，不转
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test("Webhook：即使 selfhost 开启 WEBHOOK_ALLOW_PRIVATE=true，云端元数据端点仍永久硬封锁", async () => {
+  for (const metaUrl of [
+    "http://169.254.169.254/latest/meta-data/",
+    "http://0xa9fea9fe/latest/meta-data/",
+    "http://[fd00:ec2::254]/latest/meta-data/",
+    "http://[::ffff:169.254.169.254]/latest/meta-data/",
+  ]) {
+    assert.throws(() => validateWebhookUrl(metaUrl), /元数据|metadata/i, `应硬封锁 ${metaUrl}`);
+  }
+  const metaV4Dns = (async () => [{ address: "169.254.169.254", family: 4 }]) as unknown as typeof lookup;
+  const metaV6Dns = (async () => [{ address: "fd00:ec2::254", family: 6 }]) as unknown as typeof lookup;
+  await assert.rejects(resolveWebhookTarget(new URL("http://meta.invalid/hook"), metaV4Dns), /元数据|metadata/i);
+  await assert.rejects(resolveWebhookTarget(new URL("http://meta.invalid/hook"), metaV6Dns), /元数据|metadata/i);
+  await assert.rejects(postWebhook("http://meta.invalid/hook", "hello", "", metaV4Dns), /元数据|metadata/i);
 });

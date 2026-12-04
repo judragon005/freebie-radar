@@ -1,4 +1,4 @@
-import { pickStr, safeUrl, type ExternalHit, type ExternalProvider } from "./types.ts";
+import { pickStr, safeHitUrl, safeOutboundUrl, type ExternalHit, type ExternalProvider } from "./types.ts";
 
 type SgalResult = { name?: unknown; tags?: unknown; items?: unknown };
 
@@ -21,7 +21,9 @@ const DEFAULT_CANDIDATES = [
 
 /** 一个候选入口跑一次；没解析到任何 SSE 帧就当成入口失效（CF 挑战页也是 200 + HTML）。 */
 async function tryBase(ctx: Parameters<ExternalProvider["search"]>[0], baseUrl: string, perSite: number): Promise<ExternalHit[]> {
-  const res = await ctx.http.raw(`${baseUrl}/gal`, {
+  const safeBase = safeOutboundUrl(baseUrl);
+  if (!safeBase) throw new Error("SearchGal 入口地址必须是 http(s)");
+  const res = await ctx.http.raw(`${safeBase}/gal`, {
     method: "POST",
     headers: {
       "content-type": "application/x-www-form-urlencoded",
@@ -29,6 +31,7 @@ async function tryBase(ctx: Parameters<ExternalProvider["search"]>[0], baseUrl: 
     },
     body: `game=${encodeURIComponent(ctx.query)}`,
     timeoutMs: ctx.timeoutMs,
+    signal: ctx.signal,
   });
   if (res.status >= 400) throw new Error(`HTTP ${res.status}`);
 
@@ -55,7 +58,7 @@ async function tryBase(ctx: Parameters<ExternalProvider["search"]>[0], baseUrl: 
     for (const raw of result.items) {
       if (taken >= perSite || out.length >= ctx.limit) break;
       const item = raw as { name?: unknown; url?: unknown };
-      const url = safeUrl(item.url);
+      const url = safeHitUrl(item.url);
       const title = pickStr(item.name, 200);
       if (!url || !title) continue;
       const titleKey = title.toLowerCase();
@@ -97,9 +100,15 @@ export const searchgalProvider: ExternalProvider = {
 
     let lastError: Error | null = null;
     for (const base of bases) {
+      if (ctx.signal?.aborted) {
+        throw ctx.signal.reason instanceof Error ? ctx.signal.reason : new Error("外部检索超时");
+      }
       try {
         return await tryBase(ctx, base, perSite);
       } catch (err) {
+        if (ctx.signal?.aborted) {
+          throw ctx.signal.reason instanceof Error ? ctx.signal.reason : new Error("外部检索超时");
+        }
         lastError = err instanceof Error ? err : new Error(String(err));
       }
     }

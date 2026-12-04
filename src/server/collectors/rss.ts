@@ -1,5 +1,6 @@
 import { XMLParser } from "fast-xml-parser";
 import { cleanText, extractImageFromHtml, parseDate, sanitizeImageUrl } from "../enrich/normalize.ts";
+import { EgressGuardError } from "../egress-guard.ts";
 import { flaresolverrGet, hasFlare } from "../flaresolverr.ts";
 import type { Collector, RawItem } from "./types.ts";
 
@@ -142,8 +143,11 @@ export const rssCollector: Collector = {
 
     for (const feed of feeds) {
       const limit = Math.min(feed.limit ?? 30, ctx.maxItems);
-      const viaFlare = feed.via === "flaresolverr" || (feed.via !== "direct" && hasFlare() && Boolean(ctx.config.preferFlare));
+      const viaFlare = !ctx.egressGuarded && (feed.via === "flaresolverr" || (feed.via !== "direct" && hasFlare() && Boolean(ctx.config.preferFlare)));
       try {
+        if (ctx.egressGuarded && feed.via === "flaresolverr") {
+          throw new EgressGuardError("自定义 RSS 源不允许通过 FlareSolverr 绕过出口安全检查");
+        }
         let body: string;
         if (viaFlare) {
           const res = await flaresolverrGet(feed.url);

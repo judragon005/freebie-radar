@@ -12,6 +12,7 @@ import { config } from "../config.ts";
 import { all, run } from "../db.ts";
 import { urlKey } from "../enrich/normalize.ts";
 import { createHttp } from "../http.ts";
+import { resolveVisibility, visibilitySql, withActiveOnly, type VisibilityPolicy } from "../visibility.ts";
 import { createGenericProvider } from "./generic.ts";
 import { CATALOG, findCatalogEntry, type CatalogEntry } from "./catalog.ts";
 import { pansouProvider } from "./pansou.ts";
@@ -26,6 +27,8 @@ const BUILTINS: Map<string, ExternalProvider> = new Map(
 /** 缓存有效期：热门关键词不必每次打上游。0 表示禁用缓存。 */
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const MAX_HITS = 120;
+/** 单次外部检索总体截止时间（毫秒），防止多入口串行重试拖延至 75s+ 并确保 SSE 干净收尾。 */
+export const DEFAULT_SEARCH_DEADLINE_MS = 45_000;
 
 type ProviderRow = {
   id: string;
@@ -100,11 +103,13 @@ function readCache(provider: string, qKey: string): { hits: ExternalHit[]; fetch
 
 function writeCache(provider: string, qKey: string, hits: ExternalHit[]): void {
   try {
+    // 共享缓存永不落库视图相关的 existingItemId，每次读取均按当前访问者可见性现算
+    const sanitized = hits.map(({ existingItemId: _omit, ...rest }) => rest);
     run(
       "INSERT OR REPLACE INTO external_cache (provider, q_key, hits, fetched_at) VALUES (?, ?, ?, ?)",
       provider,
       qKey,
-      JSON.stringify(hits),
+      JSON.stringify(sanitized),
       new Date().toISOString(),
     );
   } catch {
@@ -112,14 +117,20 @@ function writeCache(provider: string, qKey: string, hits: ExternalHit[]): void {
   }
 }
 
-/** 外部链接命中库内条目时回填 id —— 这是两条通路唯一允许的交叉点。 */
-function attachExisting(hits: ExternalHit[]): number {
+/** 外部链接命中库内条目时回填 id —— 这是两条通路唯一允许的交叉点（严格受当前视角可见性约束）。 */
+function attachExisting(hits: ExternalHit[], visibility?: VisibilityPolicy): number {
+  for (const hit of hits) hit.existingItemId = null;
   const keys = hits.map((h) => urlKey(h.url)).filter((k) => k.length >= 6);
   if (!keys.length) return 0;
   const uniq = [...new Set(keys)];
   const marks = uniq.map(() => "?").join(",");
+  const effectiveVis = visibility
+    ? withActiveOnly(visibility)
+    : resolveVisibility({ publicMode: false, userId: null, requireActiveOnly: true });
+  const { where: visWhere, params: visParams } = visibilitySql(effectiveVis);
   const rows = all<{ id: number; url_key: string }>(
-    `SELECT id, url_key FROM items WHERE status = 'active' AND url_key IN (${marks})`,
+    `SELECT id, url_key FROM items WHERE ${visWhere.join(" AND ")} AND url_key IN (${marks})`,
+    ...visParams,
     ...uniq,
   );
   if (!rows.length) return 0;
@@ -133,92 +144,147 @@ function attachExisting(hits: ExternalHit[]): number {
   return found;
 }
 
+function raceWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  const toError = () => (signal.reason instanceof Error ? signal.reason : new Error("外部检索超时"));
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(toError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(toError());
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      (err) => { signal.removeEventListener("abort", onAbort); reject(err); },
+    );
+  });
+}
+
 /**
  * 并发跑所有启用的源，谁先完成谁先 emit（SSE 逐帧），单源失败只标该源。
  * 每个源各自 createHttp：createHttp 内的 gap 是串行的，共用一个 client 会把并发扇出变成排队。
  */
 export async function searchExternal(
-  opts: { query: string; limit?: number; providerIds?: string[]; skipCache?: boolean },
+  opts: {
+    query: string;
+    limit?: number;
+    providerIds?: string[];
+    skipCache?: boolean;
+    deadlineMs?: number;
+    signal?: AbortSignal;
+    visibility?: VisibilityPolicy;
+  },
   emit: (ev: ExternalEvent) => Promise<void> | void,
 ): Promise<void> {
   const query = opts.query.trim();
   if (!query) return;
   const all_ = listProviders().filter((p) => !opts.providerIds?.length || opts.providerIds.includes(p.provider.id));
   if (!all_.length) {
-    await emit({ type: "done", providers: 0, hits: 0, existing: 0 });
+    if (!opts.signal?.aborted) await emit({ type: "done", providers: 0, hits: 0, existing: 0 });
     return;
   }
 
   const totalLimit = Math.min(Math.max(opts.limit ?? MAX_HITS, 1), MAX_HITS);
   const perProvider = Math.min(Math.max(Math.ceil(totalLimit / all_.length), 5), 30);
   const qKey = `${query.toLowerCase()}|${all_.map((p) => p.provider.id + hashConfig(p.config)).join(",")}`;
+  const deadlineMs = Math.max(1, opts.deadlineMs ?? DEFAULT_SEARCH_DEADLINE_MS);
+
+  const deadlineController = new AbortController();
+  const timer = setTimeout(() => {
+    if (!deadlineController.signal.aborted) deadlineController.abort(new Error("外部检索超时"));
+  }, deadlineMs);
+  const onCallerAbort = () => {
+    if (!deadlineController.signal.aborted) {
+      deadlineController.abort(opts.signal?.reason ?? new Error("外部检索已取消"));
+    }
+  };
+  if (opts.signal) {
+    if (opts.signal.aborted) onCallerAbort();
+    else opts.signal.addEventListener("abort", onCallerAbort, { once: true });
+  }
 
   let hitCount = 0;
   let existingCount = 0;
 
-  await Promise.all(
-    all_.map(async ({ provider, timeoutMs, config: cfg }) => {
-      const started = Date.now();
-      let status: ProviderStatus;
-      const cached = opts.skipCache ? null : readCache(provider.id, qKey);
-      if (cached) {
-        const existing = attachExisting(cached.hits);
-        hitCount += cached.hits.length;
-        existingCount += existing;
-        await emit({
-          type: "provider",
-          value: {
+  try {
+    await Promise.all(
+      all_.map(async ({ provider, timeoutMs, config: cfg }) => {
+        const started = Date.now();
+        let status: ProviderStatus;
+        const cached = opts.skipCache ? null : readCache(provider.id, qKey);
+        if (cached) {
+          const existing = attachExisting(cached.hits, opts.visibility);
+          hitCount += cached.hits.length;
+          existingCount += existing;
+          if (!opts.signal?.aborted) {
+            await emit({
+              type: "provider",
+              value: {
+                provider: provider.id,
+                label: provider.label,
+                ok: true,
+                hits: cached.hits,
+                cached: true,
+                elapsedMs: Date.now() - started,
+              },
+            });
+          }
+          return;
+        }
+        try {
+          const effectiveTimeout = Math.max(1, Math.min(timeoutMs, deadlineMs));
+          const http = createHttp({
+            proxy: config.httpsProxy || config.httpProxy,
+            timeoutMs: effectiveTimeout,
+            gapMs: 0,
+            signal: deadlineController.signal,
+            egressGuard: true,
+          });
+          const hits = await raceWithSignal(
+            provider.search({
+              query,
+              limit: perProvider,
+              config: cfg,
+              timeoutMs: effectiveTimeout,
+              signal: deadlineController.signal,
+              http,
+              log: () => {},
+            }),
+            deadlineController.signal,
+          );
+          const trimmed = hits.slice(0, perProvider);
+          writeCache(provider.id, qKey, trimmed);
+          const existing = attachExisting(trimmed, opts.visibility);
+          hitCount += trimmed.length;
+          existingCount += existing;
+          status = {
             provider: provider.id,
             label: provider.label,
             ok: true,
-            hits: cached.hits,
-            cached: true,
+            hits: trimmed,
             elapsedMs: Date.now() - started,
-          },
-        });
-        return;
-      }
-      try {
-        const http = createHttp({
-          proxy: config.httpsProxy || config.httpProxy,
-          timeoutMs,
-          gapMs: 0,
-        });
-        const hits = await provider.search({
-          query,
-          limit: perProvider,
-          config: cfg,
-          timeoutMs,
-          http,
-          log: () => {},
-        });
-        const trimmed = hits.slice(0, perProvider);
-        const existing = attachExisting(trimmed);
-        writeCache(provider.id, qKey, trimmed);
-        hitCount += trimmed.length;
-        existingCount += existing;
-        status = {
-          provider: provider.id,
-          label: provider.label,
-          ok: true,
-          hits: trimmed,
-          elapsedMs: Date.now() - started,
-        };
-      } catch (err) {
-        status = {
-          provider: provider.id,
-          label: provider.label,
-          ok: false,
-          hits: [],
-          error: err instanceof Error ? err.message : String(err),
-          elapsedMs: Date.now() - started,
-        };
-      }
-      await emit({ type: "provider", value: status });
-    }),
-  );
+          };
+        } catch (err) {
+          status = {
+            provider: provider.id,
+            label: provider.label,
+            ok: false,
+            hits: [],
+            error: err instanceof Error ? err.message : String(err),
+            elapsedMs: Date.now() - started,
+          };
+        }
+        if (!opts.signal?.aborted) await emit({ type: "provider", value: status });
+      }),
+    );
 
-  await emit({ type: "done", providers: all_.length, hits: hitCount, existing: existingCount });
+    if (!opts.signal?.aborted) {
+      await emit({ type: "done", providers: all_.length, hits: hitCount, existing: existingCount });
+    }
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onCallerAbort);
+  }
 }
 
 /** 管理面板用：列出全部源（含未启用），绝不暴露 config 原文里的 token 之外的敏感项由调用方决定。 */
@@ -410,7 +476,7 @@ export async function testProvider(id: string): Promise<{ ok: boolean; hits: num
   const timeoutMs = Number(cfg.timeoutMs ?? provider.defaults?.timeoutMs ?? 12_000) || 12_000;
   const started = Date.now();
   try {
-    const http = createHttp({ proxy: config.httpsProxy || config.httpProxy, timeoutMs, gapMs: 0 });
+    const http = createHttp({ proxy: config.httpsProxy || config.httpProxy, timeoutMs, gapMs: 0, egressGuard: true });
     const hits = await provider.search({
       query: pickStr(cfg.testQuery) || "test",
       limit: 5,

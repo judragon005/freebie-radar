@@ -1,4 +1,4 @@
-import { pickStr, safeUrl, type ExternalHit, type ExternalProvider } from "./types.ts";
+import { pickStr, safeHitUrl, safeOutboundUrl, type ExternalHit, type ExternalProvider } from "./types.ts";
 
 /**
  * 配置式插件：只吃普通 JSON API，不执行任何用户提供的代码。
@@ -65,7 +65,7 @@ export function createGenericProvider(row: {
       const urlTemplate = pickStr(spec.url, 2048);
       if (!urlTemplate) throw new Error("未配置请求地址");
       const url = fill(urlTemplate, ctx.query);
-      const outer = safeUrl(url);
+      const outer = safeOutboundUrl(url);
       if (!outer) throw new Error("请求地址必须是 http(s)");
 
       const method = (pickStr(spec.method, 8) || "GET").toUpperCase();
@@ -78,7 +78,7 @@ export function createGenericProvider(row: {
       const body = method === "GET" ? undefined : fill(pickStr(spec.body, 4096) || `q=${encodeURIComponent(ctx.query)}`, ctx.query);
       if (body && !headers["content-type"]) headers["content-type"] = "application/x-www-form-urlencoded";
 
-      const res = await ctx.http.raw(outer, { method, headers, body, timeoutMs: ctx.timeoutMs });
+      const res = await ctx.http.raw(outer, { method, headers, body, timeoutMs: ctx.timeoutMs, signal: ctx.signal });
       if (res.status >= 400) throw new Error(`HTTP ${res.status}`);
       let data: unknown;
       try {
@@ -114,7 +114,7 @@ export function createGenericProvider(row: {
         if (!raw || typeof raw !== "object") continue;
         const item = raw as Record<string, unknown>;
         const title = pickStr(take(item, "title"), 200);
-        const itemUrl = safeUrl(take(item, "url"));
+        const itemUrl = safeHitUrl(take(item, "url"));
         if (!title || !itemUrl || seen.has(itemUrl)) continue;
         seen.add(itemUrl);
         const field = (name: string) => pickStr(take(item, name), 400);
@@ -123,7 +123,7 @@ export function createGenericProvider(row: {
           title,
           url: itemUrl,
           summary: field("summary") || null,
-          imageUrl: safeUrl(take(item, "imageUrl")) || null,
+          imageUrl: safeOutboundUrl(take(item, "imageUrl")) || null,
           publishedAt: field("publishedAt") || null,
           extractCode: field("extractCode") || null,
           size: field("size") || null,
