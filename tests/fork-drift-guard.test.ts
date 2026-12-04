@@ -103,7 +103,7 @@ test("認知護欄：GLOSSARY.md 零實作滲漏且 ≤ 150 行", () => {
   assert.deepEqual(leaks, [], `GLOSSARY.md 檢出實作細節滲漏：${leaks.join(", ")}`);
 });
 
-test("認知護欄：docs/adr/ 維持連續編號且每篇 ≤ 25 行", () => {
+test("認知護欄：docs/adr/ 維持連續編號、每篇 ≤ 25 行，且與 AGENTS.md 範圍指標同步", () => {
   const adrDir = join(ROOT, "docs", "adr");
   const files = readdirSync(adrDir)
     .filter((f) => f.endsWith(".md"))
@@ -115,6 +115,40 @@ test("認知護欄：docs/adr/ 維持連續編號且每篇 ≤ 25 行", () => {
     const lineCount = readFileSync(join(adrDir, file), "utf8").trimEnd().split(/\r?\n/).length;
     assert.ok(lineCount <= 25, `${file} 達 ${lineCount} 行，超出 25 行精簡門檻`);
   });
+  const latestNum = String(files.length).padStart(4, "0");
+  const agents = readFileSync(join(ROOT, "AGENTS.md"), "utf8");
+  assert.ok(
+    agents.includes(`docs/adr/0001..${latestNum}`),
+    `AGENTS.md 的 ADR 範圍指標過期：應包含 docs/adr/0001..${latestNum}`,
+  );
+});
+
+test("機械安全守衛：http.ts 一律採 --data-raw 且 routes.ts 不可直讀裸 x-forwarded-for", () => {
+  const httpSrc = readFileSync(join(ROOT, "src", "server", "http.ts"), "utf8");
+  assert.equal(
+    httpSrc.includes("--data-binary"),
+    false,
+    "src/server/http.ts 禁止使用 curl --data-binary（@ 開頭請求體會觸發本地檔讀取）；一律改用 --data-raw",
+  );
+  const routesSrc = readFileSync(join(ROOT, "src", "server", "routes.ts"), "utf8");
+  assert.equal(
+    /x-forwarded-for/i.test(routesSrc),
+    false,
+    "src/server/routes.ts 禁止直讀裸 x-forwarded-for 標頭；一律改用 security.ts 的 clientAddress(c)",
+  );
+});
+
+test("零退化守衛：i18n:check 未覆蓋中文文案不得高於上游既有基線（≤ 5 條）", () => {
+  const res = spawnSync(process.execPath, ["--no-warnings", join(ROOT, "scripts", "i18n-check.mjs")], {
+    cwd: ROOT,
+    encoding: "utf8",
+  });
+  const out = `${res.stdout}\n${res.stderr}`;
+  if (res.status === 0) return;
+  const m = /未覆盖\s+(\d+)\s+条/.exec(out);
+  assert.ok(m, `無法解析 scripts/i18n-check.mjs 輸出：\n${out}`);
+  const missing = Number(m![1]);
+  assert.ok(missing <= 5, `新增了未翻譯中文文案（目前未覆蓋 ${missing} 條，上游基線為 5 條）：\n${out}`);
 });
 
 test("契約對齊：taxonomy.ts 分類總數與 AGENTS.md / channel-query.ts 保持一致", () => {

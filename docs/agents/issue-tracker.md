@@ -6,6 +6,7 @@ Issues and specs for this repo live as GitHub issues in `judragon005/freebie-rad
 
 - Target repository for all `gh issue` and `gh pr` commands: `judragon005/freebie-radar` (never `upstream` `ZiChuanLan/freebie-radar`).
 - `main` strictly tracks `upstream/main`. All custom development merges into `dev` (`gh pr create --base dev ...`).
+- **Non-default base branch close rule**: Because `main` is the repository's default branch, GitHub does **not** auto-close issues referenced via `Closes #N` when a PR merges into `dev`. After merging a PR into `dev`, explicitly close its spec and child tickets with `gh issue comment` + `gh issue close`.
 
 ## Conventions
 
@@ -51,5 +52,5 @@ Used by `/wayfinder`. The **map** is a single issue with **child** issues as tic
 - **Child ticket**: an issue linked to the map as a GitHub sub-issue (see **Make an issue a sub-issue of a parent**). Where sub-issues aren't enabled, add the child to a task list in the map body and put `Part of #<map>` at the top of the child body. Labels: `wayfinder:<type>` (`research`/`prototype`/`grilling`/`task`). Once claimed, the ticket is assigned to the driving dev.
 - **Blocking**: see **Blocking** under Conventions.
 - **Frontier query**: list the map's open sub-issues with no assignee and no open blocker, in map order; the first wins. `gh api --paginate repos/{owner}/{repo}/issues/<map>/sub_issues --jq '.[] | select(.state == "open" and (.assignees | length) == 0 and .issue_dependencies_summary.blocked_by == 0) | "#\(.number) \(.title)"'`. Without sub-issues, read the children from the map's task list instead, and drop any with an assignee or an open issue in its `Blocked by` line.
-- **Claim**: `gh issue edit <n> --add-assignee @me`, the session's first write.
+- **Claim**: `gh issue edit <n> --add-assignee '@me'`, the session's first write. _(On Windows PowerShell 5.1, always quote `'@me'` so PowerShell does not parse bare `@me` as variable splatting.)_
 - **Resolve**: append the answer via `gh issue comment <n> --body "<answer>"`, then `gh issue close <n>`, then append a context pointer (gist + link) to the map's Decisions-so-far.
