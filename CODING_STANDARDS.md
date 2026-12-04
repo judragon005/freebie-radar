@@ -20,3 +20,8 @@ Loaded automatically by `/code-review` (Standards axis). Mechanical rules (typec
 
 - Keep edits to upstream God-Files (`routes.ts`, `App.tsx`, `collectors/index.ts`, `push.ts`, `OpsPanel.tsx`) to minimal thin delegations into new focused modules (`egress-guard.ts`, `visibility.ts`, `finalize.ts`).
 - Consolidate repeated route/transport boilerplate (such as `viewerVisibility`, `execCurl`, `sendJson`) within the files touched by a change, and omit speculative parameters or hooks with zero callers.
+
+## 5. Disabled-Schedule Queue Safety & Upstream Rule Freezing
+
+- When a scheduled delivery interval is disabled (e.g., `batchIntervalMin === 0`), guard every enqueue path—including rate-limit `overflow` and preview deduper `markSeen`—so non-instant items neither leak into persistent `queued` rows that no scheduler will ever flush nor poison deduplication for subsequent instant items.
+- When converging scattered call sites into a shared module (`finalize.ts`, `push.ts`), freeze existing upstream rule predicates (e.g., `isOfflineWorthy`) and existing test assertions unless a spec explicitly asks to change rule semantics.

@@ -151,6 +151,82 @@ test("零退化守衛：i18n:check 未覆蓋中文文案不得高於上游既有
   assert.ok(missing <= 5, `新增了未翻譯中文文案（目前未覆蓋 ${missing} 條，上游基線為 5 條）：\n${out}`);
 });
 
+test("機械分類守衛：所有分類終態 UPDATE items SET 寫入 ai 時必同步寫入 ai_keep", () => {
+  const serverDir = join(ROOT, "src", "server");
+  const files: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith(".ts")) files.push(full);
+    }
+  };
+  walk(serverDir);
+
+  const offenders: string[] = [];
+  const updateSqlRe = /(["'`])(UPDATE\s+items\s+SET[\s\S]*?WHERE[\s\S]*?)\1/g;
+  for (const file of files) {
+    const rel = file.slice(ROOT.length + 1).replace(/\\/g, "/");
+    const text = readFileSync(file, "utf8");
+    for (const match of text.matchAll(updateSqlRe)) {
+      const sql = match[2] ?? "";
+      const writesWholeAi = /\bai\s*=\s*(\?|COALESCE\s*\()/i.test(sql);
+      const writesClassification = /\b(kind|category)\s*=/.test(sql);
+      if (writesWholeAi && writesClassification && !/\bai_keep\s*=/.test(sql)) {
+        offenders.push(`${rel}: ${sql.replace(/\s+/g, " ").slice(0, 120)}`);
+      }
+    }
+  }
+  assert.deepEqual(
+    offenders,
+    [],
+    `下列 UPDATE items 分類落庫語句寫入 ai 卻漏同步 ai_keep（違反 ADR-0003 雙寫契約）：\n${offenders.join("\n")}`,
+  );
+});
+
+test("機械分類守衛：shouldQueueForReview 與 enforceFreebieEvidence 收斂於 finalize.ts 單一入口", () => {
+  const serverDir = join(ROOT, "src", "server");
+  const files: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith(".ts")) files.push(full);
+    }
+  };
+  walk(serverDir);
+
+  const reviewCallers: string[] = [];
+  const evidenceCallers: string[] = [];
+  const allowedReview = new Set(["src/server/enrich/classify.ts", "src/server/enrich/finalize.ts"]);
+  const allowedEvidence = new Set([
+    "src/server/enrich/index.ts",
+    "src/server/enrich/finalize.ts",
+    "src/server/cli.ts", // 既有 backfill-obtain 單欄維運子命令
+  ]);
+
+  for (const file of files) {
+    const rel = file.slice(ROOT.length + 1).replace(/\\/g, "/");
+    const text = readFileSync(file, "utf8");
+    if (/\bshouldQueueForReview\s*\(/.test(text) && !allowedReview.has(rel)) {
+      reviewCallers.push(rel);
+    }
+    if (/\benforceFreebieEvidence\s*\(/.test(text) && !allowedEvidence.has(rel)) {
+      evidenceCallers.push(rel);
+    }
+  }
+  assert.deepEqual(
+    reviewCallers,
+    [],
+    `禁止繞過 finalize.ts 直接呼叫 shouldQueueForReview：${reviewCallers.join(", ")}`,
+  );
+  assert.deepEqual(
+    evidenceCallers,
+    [],
+    `禁止繞過 finalize.ts 直接呼叫 enforceFreebieEvidence：${evidenceCallers.join(", ")}`,
+  );
+});
+
 test("契約對齊：taxonomy.ts 分類總數與 AGENTS.md / channel-query.ts 保持一致", () => {
   assert.equal(CATEGORY_KEYS.length, 26, "CATEGORY_KEYS 變動時須同步檢視 AGENTS.md 與 GLOSSARY.md");
   const agents = readFileSync(join(ROOT, "AGENTS.md"), "utf8");
