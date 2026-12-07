@@ -1,4 +1,4 @@
-# Codebase Map & Seam Reference (v1.3.0 Baseline + dev Spec 1–2)
+# Codebase Map & Seam Reference (v1.3.0 Baseline + dev Spec 1–3)
 
 > Disclosed reference for agents exploring `freebie-radar`. Load on demand when modifying architecture, seams, security boundaries, tests, or upstream docs. Canonical domain terms live in `GLOSSARY.md`; hard-to-reverse decisions live in `docs/adr/0001..0011`.
 
@@ -38,9 +38,9 @@
 
 ## 4. Test Seams & Coverage Blind Spots
 
-- **Working Seams**: `node:test` + `:memory:` `node:sqlite` + Hono `app.request()` + `egress-guard.ts` / `http.ts` dual-transport (`node` & `curl`) DI (`resolver`, `transport`) + `visibility.ts` policy seam + `enrich/finalize.ts` pure finalization seam + `push.ts` in-place policy & `resetPushQueueForTests` seam + `updater.ts` `resetBuildInfoCacheForTest` seam + `scripts/pw-collect.mjs` `createLoopbackHandler`/`startLoopbackServer({ port: 0 })` factory + zero-dep `.tsx` SSR testing inside plain `node --test` via `import { tsImport } from "tsx/esm/api"` + `react-dom/server` `renderToStaticMarkup`. Baseline: **33 files, 335 pass** (~15s).
+- **Working Seams**: `node:test` + `:memory:` `node:sqlite` + Hono `app.request()` + `egress-guard.ts` / `http.ts` dual-transport (`node` & `curl`) DI (`resolver`, `transport`) + `visibility.ts` policy seam + `enrich/finalize.ts` pure finalization seam + `push.ts` in-place policy & `resetPushQueueForTests` seam + `updater.ts` `resetBuildInfoCacheForTest` seam + `crypto.ts` `resetCryptoCache` / `auth.ts` `registerAuthRoutes` / `flaresolverr.ts` `releaseFlareSession` + `Collector.collect(ctx)` stub `ctx.http` & loopback runner seam + `scripts/pw-collect.mjs` `createLoopbackHandler`/`startLoopbackServer({ port: 0 })` factory + zero-dep `.tsx` SSR testing inside plain `node --test` via `import { tsImport } from "tsx/esm/api"` + `react-dom/server` `renderToStaticMarkup`. Baseline: **43 files, 411 pass** (~17s; Spec 3 added 9 test files / +76 tests with zero prod-code edits).
 - **Windows Worktree Gotcha**: When running parallel `git worktree` checkouts under `.worktrees/` (git-excluded via `.git/info/exclude`), link dependencies at zero disk cost with `cmd /c mklink /J "<wt>\node_modules" "d:\APP\freebie-radar\node_modules"`, and ALWAYS remove the junction first (`cmd /c rmdir "<wt>\node_modules"`) before `git worktree remove`.
-- **Zero-Coverage Subsystems**: Remaining React UI panels (except `SearchPage.tsx`, `useExternalSearch.ts`, `navigation.ts`, `session.ts`, `auth.ts`), 12 collectors (`bsky`, `cheapshark`, `epic`, `gamerpower`, `github`, `gog`, `linuxdo`, `mock`, `steam`, `telegram`, `v2ex`, `cookie`), `auth.ts` OAuth/bootstrap/reset, `access.ts`, `flaresolverr.ts`, `telegram.ts`, `crypto.ts`, `cron.ts`, `local/*`, `enrich/codes.ts`, `enrich/prompt-sync.ts`.
+- **Remaining Uncovered Subsystems (Intentionally Deferred per ADR-0009 / ADR-0010)**: Large interactive React admin/view panels (excluding covered `SearchPage.tsx`, `AdminGate.tsx`, `WorkspaceScope.tsx`, `ItemClassificationEditor.tsx`, `useExternalSearch.ts`, `navigation.ts`, `session.ts`, `auth.ts`, `feedQuery.ts`, `i18n.ts`, `sources.ts`, `theme.ts`) and login-site local helper `src/server/local/*`.
 
 ## 5. Known Upstream Doc Drift (Do Not Trust Blindly)
 
