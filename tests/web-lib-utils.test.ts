@@ -1,0 +1,512 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import { tsImport } from "tsx/esm/api";
+import {
+  applyDocumentLang,
+  dateLocale,
+  getLang,
+  LANGS,
+  setLang,
+  t,
+  tr,
+  type Lang,
+} from "../src/web/src/lib/i18n.ts";
+import {
+  expiresLabel,
+  formatInterval,
+  groupOfSource,
+  timeAgo,
+} from "../src/web/src/lib/sources.ts";
+import {
+  applyTheme,
+  getCurrentTheme,
+  getThemeMode,
+  initTheme,
+  resolveTheme,
+  setThemeMode,
+  subscribeTheme,
+} from "../src/web/src/lib/theme.ts";
+import type { Source } from "../src/web/src/types.ts";
+
+function stubGlobals(overrides: Record<string, unknown>): () => void {
+  const prev = new Map<string, PropertyDescriptor | undefined>();
+  for (const [key, value] of Object.entries(overrides)) {
+    prev.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+    if (value === undefined) {
+      delete (globalThis as Record<string, unknown>)[key];
+    } else {
+      Object.defineProperty(globalThis, key, {
+        value,
+        configurable: true,
+        writable: true,
+        enumerable: true,
+      });
+    }
+  }
+  return () => {
+    for (const [key, desc] of prev) {
+      if (desc) {
+        Object.defineProperty(globalThis, key, desc);
+      } else {
+        delete (globalThis as Record<string, unknown>)[key];
+      }
+    }
+  };
+}
+
+function makeStorage(initial: Record<string, string> = {}, opts: { throwOnGet?: boolean; throwOnSet?: boolean } = {}) {
+  const map = new Map<string, string>(Object.entries(initial));
+  return {
+    map,
+    getItem(key: string) {
+      if (opts.throwOnGet) throw new Error("storage read blocked");
+      return map.get(key) ?? null;
+    },
+    setItem(key: string, value: string) {
+      if (opts.throwOnSet) throw new Error("storage write blocked");
+      map.set(key, value);
+    },
+    removeItem(key: string) {
+      map.delete(key);
+    },
+  };
+}
+
+function makeSource(id: string): Source {
+  return {
+    id,
+    name: id,
+    kind: "rss",
+    enabled: true,
+    interval_sec: 600,
+    config: {},
+    last_run_at: null,
+    last_status: null,
+    last_error: null,
+    items: 0,
+    latest_item_at: null,
+  };
+}
+
+describe("i18n: UI Locale 切换、插值、缺键回退与日期语系", () => {
+  test("默认中文下保留原文、支持占位插值且 tr 与 t 等价", () => {
+    assert.equal(getLang(), "zh");
+    assert.equal(dateLocale(), "zh-CN");
+    assert.deepEqual(LANGS.map((l) => l.key), ["zh", "en"]);
+    assert.equal(tr, t);
+
+    assert.equal(t("刚刚"), "刚刚");
+    assert.equal(t("{n} 分钟前", { n: 5 }), "5 分钟前");
+    assert.equal(t("未提供的占位 {missing} 保持原样", {}), "未提供的占位 {missing} 保持原样");
+  });
+
+  test("setLang 切换中英、同步 <html lang>、更新 URL ?lang= 并触发重载；同语系为幂等空操作", () => {
+    const storage = makeStorage();
+    const htmlEl = { lang: "" };
+    let reloads = 0;
+    const replacedUrls: string[] = [];
+
+    const mockWindow = {
+      localStorage: storage,
+      location: {
+        href: "https://radar.example/?preset=free&lang=zh#feed",
+        search: "?preset=free&lang=zh",
+        reload: () => {
+          reloads += 1;
+        },
+      },
+      history: {
+        state: { idx: 1 },
+        replaceState: (_state: unknown, _title: string, url: URL | string) => {
+          replacedUrls.push(String(url));
+        },
+      },
+      navigator: { language: "zh-CN" },
+    };
+
+    const restore = stubGlobals({
+      window: mockWindow,
+      document: { documentElement: htmlEl },
+    });
+
+    try {
+      // 同语言切换不触发持久化或重载
+      setLang("zh");
+      assert.equal(reloads, 0);
+      assert.equal(storage.map.has("radar.lang"), false);
+
+      // 切换为英文
+      setLang("en");
+      assert.equal(getLang(), "en");
+      assert.equal(dateLocale(), "en-US");
+      assert.equal(htmlEl.lang, "en");
+      assert.equal(storage.map.get("radar.lang"), "en");
+      assert.equal(reloads, 1);
+      assert.equal(replacedUrls.at(-1), "https://radar.example/?preset=free&lang=en#feed");
+
+      // 英文查表、参数插值与缺键回退
+      assert.equal(t("刚刚"), "just now");
+      assert.equal(t("{n} 分钟前", { n: 12 }), "12 min ago");
+      assert.equal(t("切换界面语言：{lang}", { lang: "English" }), "Switch UI language: English");
+      assert.equal(t("这是一个不存在的词条：{v}", { v: 42 }), "这是一个不存在的词条：42");
+
+      // 无 ?lang= 时不改写 history，但仍写 localStorage 与 html lang
+      mockWindow.location.href = "https://radar.example/#hot";
+      setLang("zh");
+      assert.equal(getLang(), "zh");
+      assert.equal(dateLocale(), "zh-CN");
+      assert.equal(htmlEl.lang, "zh-CN");
+      assert.equal(storage.map.get("radar.lang"), "zh");
+      assert.equal(reloads, 2);
+      assert.equal(replacedUrls.length, 1);
+
+      // applyDocumentLang 可单独把当前语言同步到 documentElement
+      htmlEl.lang = "";
+      applyDocumentLang();
+      assert.equal(htmlEl.lang, "zh-CN");
+    } finally {
+      if (getLang() !== "zh") {
+        setLang("zh");
+      }
+      restore();
+    }
+  });
+
+  test("初始化 detectLang 优先级：URL ?lang= > localStorage > navigator.language > 默认 zh", async () => {
+    type I18nMod = { getLang: () => Lang; dateLocale: () => string };
+
+    // 1. URL ?lang=en 优先于 localStorage 的 zh，并回写 localStorage
+    {
+      const storage = makeStorage({ "radar.lang": "zh" });
+      const restore = stubGlobals({
+        window: {
+          location: { search: "?lang=en" },
+          localStorage: storage,
+          navigator: { language: "zh-CN" },
+        },
+      });
+      try {
+        const mod = (await tsImport("../src/web/src/lib/i18n.ts?detect=url", import.meta.url)) as I18nMod;
+        assert.equal(mod.getLang(), "en");
+        assert.equal(mod.dateLocale(), "en-US");
+        assert.equal(storage.map.get("radar.lang"), "en");
+      } finally {
+        restore();
+      }
+    }
+
+    // 2. 无 URL 参数时读取 localStorage
+    {
+      const storage = makeStorage({ "radar.lang": "en" });
+      const restore = stubGlobals({
+        window: {
+          location: { search: "" },
+          localStorage: storage,
+          navigator: { language: "zh-CN" },
+        },
+      });
+      try {
+        const mod = (await tsImport("../src/web/src/lib/i18n.ts?detect=storage", import.meta.url)) as I18nMod;
+        assert.equal(mod.getLang(), "en");
+      } finally {
+        restore();
+      }
+    }
+
+    // 3. 无 URL / storage 时非中文浏览器回落英文，隐私模式抛错回落 zh
+    {
+      const storage = makeStorage();
+      const restore = stubGlobals({
+        window: {
+          location: { search: "" },
+          localStorage: storage,
+          navigator: { language: "en-GB" },
+        },
+      });
+      try {
+        const mod = (await tsImport("../src/web/src/lib/i18n.ts?detect=nav", import.meta.url)) as I18nMod;
+        assert.equal(mod.getLang(), "en");
+      } finally {
+        restore();
+      }
+    }
+
+    {
+      const storage = makeStorage({}, { throwOnGet: true });
+      const restore = stubGlobals({
+        window: {
+          location: { search: "" },
+          localStorage: storage,
+          navigator: { language: "en-US" },
+        },
+      });
+      try {
+        const mod = (await tsImport("../src/web/src/lib/i18n.ts?detect=err", import.meta.url)) as I18nMod;
+        assert.equal(mod.getLang(), "zh");
+      } finally {
+        restore();
+      }
+    }
+  });
+});
+
+describe("sources: 分组、相对时间、过期倒数与采集间隔格式化", () => {
+  test("groupOfSource 正确划分 news / community / game / software / deals 五大分组与优先级", () => {
+    // news
+    assert.equal(groupOfSource(makeSource("cctv-world")), "news");
+    assert.equal(groupOfSource(makeSource("rss-chinanews-tech")), "news");
+    assert.equal(groupOfSource(makeSource("rss-openai-blog")), "news");
+    assert.equal(groupOfSource(makeSource("rss-hnrss")), "news");
+
+    // community（含 rss-meta-appinn 优先于 software 的 /appinn/ 规则）
+    assert.equal(groupOfSource(makeSource("linuxdo-free")), "community");
+    assert.equal(groupOfSource(makeSource("v2ex-deals")), "community");
+    assert.equal(groupOfSource(makeSource("rss-nodeseek-trade")), "community");
+    assert.equal(groupOfSource(makeSource("rss-meta-appinn")), "community");
+    assert.equal(groupOfSource(makeSource("custom-search")), "community");
+    assert.equal(groupOfSource(makeSource("tg-cn-deals")), "community");
+
+    // game
+    assert.equal(groupOfSource(makeSource("epic-free")), "game");
+    assert.equal(groupOfSource(makeSource("gamerpower-pc")), "game");
+    assert.equal(groupOfSource(makeSource("rss-keylol-free")), "game");
+    assert.equal(groupOfSource(makeSource("rss-isthereanydeal")), "game");
+
+    // software
+    assert.equal(groupOfSource(makeSource("github-trending")), "software");
+    assert.equal(groupOfSource(makeSource("openrouter-free")), "software");
+    assert.equal(groupOfSource(makeSource("rss-appinn")), "software");
+    assert.equal(groupOfSource(makeSource("rss-giveawayoftheday")), "software");
+
+    // deals fallback
+    assert.equal(groupOfSource(makeSource("smzdm-deals")), "deals");
+    assert.equal(groupOfSource(makeSource("unknown-source")), "deals");
+  });
+
+  test("timeAgo 覆盖空值/非法值、未来时间、过去各分段与超 30 天日期回退", () => {
+    const fixedNow = Date.parse("2026-06-15T12:00:00.000Z");
+    const origNow = Date.now;
+    Date.now = () => fixedNow;
+
+    try {
+      assert.equal(timeAgo(null), "—");
+      assert.equal(timeAgo(undefined), "—");
+      assert.equal(timeAgo("not-a-date"), "—");
+
+      // 未来时间戳（例如 Epic 即将免费）
+      assert.equal(timeAgo(new Date(fixedNow + 30 * 60_000).toISOString()), "即将开始");
+      assert.equal(timeAgo(new Date(fixedNow + 3 * 3_600_000).toISOString()), "3 小时后开始");
+      assert.equal(timeAgo(new Date(fixedNow + 3 * 86_400_000).toISOString()), "3 天后开始");
+
+      // 过去时间戳
+      assert.equal(timeAgo(new Date(fixedNow - 10_000).toISOString()), "刚刚");
+      assert.equal(timeAgo(new Date(fixedNow - 15 * 60_000).toISOString()), "15 分钟前");
+      assert.equal(timeAgo(new Date(fixedNow - 5 * 3_600_000).toISOString()), "5 小时前");
+      assert.equal(timeAgo(new Date(fixedNow - 7 * 86_400_000).toISOString()), "7 天前");
+
+      // 超过 30 天回退为当前语系日期字符串（独立断言年月日与中英语系差异，避免同义反复）
+      const oldIso = "2026-04-01T12:00:00.000Z";
+      const prevLang = getLang();
+      const restore = stubGlobals({
+        window: {
+          localStorage: makeStorage(),
+          location: { href: "https://radar.example/", search: "", reload: () => {} },
+          history: { state: null, replaceState: () => {} },
+        },
+        document: { documentElement: { lang: "" } },
+      });
+      try {
+        setLang("zh");
+        const zhDate = timeAgo(oldIso);
+        assert.match(zhDate, /2026/);
+        assert.match(zhDate, /(?:0?4)/);
+        assert.match(zhDate, /(?:0?1)/);
+        assert.doesNotMatch(zhDate, /天前|小时前|分钟前/);
+
+        setLang("en");
+        const enDate = timeAgo(oldIso);
+        assert.match(enDate, /2026/);
+        assert.match(enDate, /(?:0?4)/);
+        assert.match(enDate, /(?:0?1)/);
+        assert.doesNotMatch(enDate, /ago/);
+        assert.notEqual(zhDate, enDate, "zh-CN 与 en-US 的本地化日期格式应有差异");
+      } finally {
+        setLang(prevLang);
+        restore();
+      }
+    } finally {
+      Date.now = origNow;
+    }
+  });
+
+  test("expiresLabel 覆盖空值、已过期、今天截止、3 天内紧急与超过 3 天非紧急", () => {
+    const fixedNow = Date.parse("2026-06-15T12:00:00.000Z");
+    const origNow = Date.now;
+    Date.now = () => fixedNow;
+
+    try {
+      assert.equal(expiresLabel(null), null);
+      assert.equal(expiresLabel(undefined), null);
+      assert.equal(expiresLabel("invalid"), null);
+
+      assert.deepEqual(expiresLabel(new Date(fixedNow - 2 * 86_400_000).toISOString()), {
+        text: "已过期",
+        urgent: true,
+      });
+      // 刚过 1 小时：Math.ceil(-1/24) === 0 → 今天截止
+      assert.deepEqual(expiresLabel(new Date(fixedNow - 3_600_000).toISOString()), {
+        text: "今天截止",
+        urgent: true,
+      });
+      // 距离截止 2.2 天：Math.ceil(2.2) === 3 → 紧急边界
+      assert.deepEqual(expiresLabel(new Date(fixedNow + 2.2 * 86_400_000).toISOString()), {
+        text: "3 天后截止",
+        urgent: true,
+      });
+      // 距离截止 3.1 天：Math.ceil(3.1) === 4 → 非紧急
+      assert.deepEqual(expiresLabel(new Date(fixedNow + 3.1 * 86_400_000).toISOString()), {
+        text: "4 天后截止",
+        urgent: false,
+      });
+    } finally {
+      Date.now = origNow;
+    }
+  });
+
+  test("formatInterval 覆盖秒、分钟、整小时与小数小时边界", () => {
+    assert.equal(formatInterval(60), "60 秒");
+    assert.equal(formatInterval(119), "119 秒");
+    assert.equal(formatInterval(120), "2 分钟");
+    assert.equal(formatInterval(900), "15 分钟");
+    assert.equal(formatInterval(3599), "60 分钟");
+    assert.equal(formatInterval(3600), "1 小时");
+    assert.equal(formatInterval(5400), "1.5 小时");
+    assert.equal(formatInterval(7200), "2 小时");
+  });
+});
+
+describe("theme: 主题模式解析、DOM 同步、持久化与系统变化订阅", () => {
+  test("getThemeMode 与 resolveTheme 覆盖合法值、非法值与存储/matchMedia 异常回退", () => {
+    const storage = makeStorage();
+    let prefersDark = true;
+    const restore = stubGlobals({
+      localStorage: storage,
+      window: {
+        matchMedia: () => ({ matches: prefersDark, addEventListener: () => {} }),
+      },
+    });
+
+    try {
+      assert.equal(getThemeMode(), "system");
+      assert.equal(resolveTheme("system"), "dark");
+      assert.equal(resolveTheme("light"), "light");
+      assert.equal(resolveTheme("dark"), "dark");
+
+      prefersDark = false;
+      assert.equal(resolveTheme("system"), "light");
+
+      storage.setItem("radar_theme", "dark");
+      assert.equal(getThemeMode(), "dark");
+      assert.equal(resolveTheme(), "dark");
+
+      storage.setItem("radar_theme", "invalid-mode");
+      assert.equal(getThemeMode(), "system");
+    } finally {
+      restore();
+    }
+
+    // localStorage / matchMedia 抛错时安全回退
+    const restoreErr = stubGlobals({
+      localStorage: makeStorage({}, { throwOnGet: true }),
+      window: {
+        matchMedia: () => {
+          throw new Error("no matchMedia");
+        },
+      },
+    });
+    try {
+      assert.equal(getThemeMode(), "system");
+      assert.equal(resolveTheme("system"), "light");
+    } finally {
+      restoreErr();
+    }
+  });
+
+  test("applyTheme、setThemeMode、subscribeTheme 与 initTheme 同步 DOM/meta 并响应系统切换", () => {
+    const storage = makeStorage();
+    const root = { dataset: {} as Record<string, string>, style: { colorScheme: "" } };
+    const metaAttrs = new Map<string, string>();
+    const metaEl = {
+      setAttribute: (name: string, value: string) => {
+        metaAttrs.set(name, value);
+      },
+    };
+
+    let prefersDark = false;
+    const mediaListeners: Array<() => void> = [];
+    const restore = stubGlobals({
+      localStorage: storage,
+      document: {
+        documentElement: root,
+        querySelector: (selector: string) => (selector === 'meta[name="color-scheme"]' ? metaEl : null),
+      },
+      window: {
+        matchMedia: () => ({
+          matches: prefersDark,
+          addEventListener: (event: string, cb: () => void) => {
+            if (event === "change") mediaListeners.push(cb);
+          },
+        }),
+      },
+    });
+
+    const events: string[] = [];
+    const unsub = subscribeTheme(() => {
+      events.push(getCurrentTheme());
+    });
+
+    try {
+      // initTheme 按当前 system(light) 刷一次
+      initTheme();
+      assert.equal(getCurrentTheme(), "light");
+      assert.equal(root.dataset.theme, "light");
+      assert.equal(root.style.colorScheme, "only light");
+      assert.equal(metaAttrs.get("content"), "only light");
+
+      // 系统切深色 + 当前为 system → 自动更新并通知订阅者
+      prefersDark = true;
+      for (const cb of mediaListeners) cb();
+      assert.equal(getCurrentTheme(), "dark");
+      assert.equal(root.dataset.theme, "dark");
+      assert.equal(root.style.colorScheme, "only dark");
+      assert.equal(metaAttrs.get("content"), "only dark");
+      assert.deepEqual(events, ["dark"]);
+
+      // 手动锁定浅色：写存储、更新 DOM 并通知订阅者
+      assert.equal(setThemeMode("light"), "light");
+      assert.equal(storage.map.get("radar_theme"), "light");
+      assert.equal(getCurrentTheme(), "light");
+      assert.deepEqual(events, ["dark", "light"]);
+
+      // 手动锁定后，系统主题变化不得覆盖或触发通知
+      prefersDark = true;
+      for (const cb of mediaListeners) cb();
+      assert.equal(getCurrentTheme(), "light");
+      assert.deepEqual(events, ["dark", "light"]);
+
+      // applyTheme 直接应用深色
+      assert.equal(applyTheme("dark"), "dark");
+      assert.equal(root.dataset.theme, "dark");
+
+      // 取消订阅后不再收到通知
+      unsub();
+      setThemeMode("dark");
+      assert.deepEqual(events, ["dark", "light"]);
+    } finally {
+      unsub();
+      // 清理至干净状态
+      setThemeMode("light");
+      restore();
+    }
+  });
+});
