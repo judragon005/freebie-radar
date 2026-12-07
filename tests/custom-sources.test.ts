@@ -93,7 +93,7 @@ test("S1: ensureSources 自動同步 4 條 Fork Source 並保留管理員手動�
   assert.equal(get<{ enabled: number }>("SELECT enabled FROM sources WHERE id = ?", "tw-briian")?.enabled, 0);
 });
 
-test("S1: deleteCustomSource 拒絕刪除 Fork Source，且 addCustomRssSource 自動避碰版控 ID", () => {
+test("S1: deleteCustomSource 拒絕刪除 Fork Source，且動態新增自訂 RSS 經 rss- 前綴隔離不覆蓋 Fork Source", () => {
   ensureSources();
 
   for (const s of CUSTOM_SEEDS) {
@@ -106,7 +106,7 @@ test("S1: deleteCustomSource 拒絕刪除 Fork Source，且 addCustomRssSource �
     name: "User Custom Collision Probe",
     url: "https://example.com/feed.xml",
   });
-  assert.notEqual(addedId, "tw-briian", "動態新增自訂 RSS 不得覆蓋 Fork Source ID");
+  assert.equal(addedId, "rss-tw-briian", "非 rss- 前綴 slug 應由 rss- 前綴隔離，不覆蓋 tw-briian");
   assert.equal(deleteCustomSource(addedId).ok, true, "動態新增自訂 RSS 仍應可正常刪除");
 });
 

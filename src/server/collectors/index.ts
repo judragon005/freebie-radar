@@ -971,7 +971,7 @@ export function addCustomRssSource(input: {
   validateEgressUrl(cleanUrl);
   const slug = (input.id || input.name).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 32);
   let id = slug.startsWith("rss-") ? slug : "rss-" + (slug || Date.now());
-  if (MANAGED_SOURCE_IDS.has(id)) id = `${id.slice(0, 24)}-custom-${Date.now().toString(36)}`;
+  if (BUILTIN_SOURCE_IDS.has(id)) id = `${id.slice(0, 24)}-custom-${Date.now().toString(36)}`;
   const feedId = id.replace(/^rss-/, "");
   const feed: Record<string, unknown> = { id: feedId, url: cleanUrl, limit: 30 };
   if (input.categoryHint?.trim()) feed.categoryHint = input.categoryHint.trim();

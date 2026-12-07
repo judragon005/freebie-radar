@@ -1153,6 +1153,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
           last_run_at: s.last_run_at, last_status: s.last_status,
         }),
         enabled: s.enabled === 1,
+        // UI 刪除保護用（含 Fork Source）；出口 SSRF 豁免判斷仍以 BUILTIN_SOURCE_IDS 為準（見下方 PUT 驗證）
         builtIn: MANAGED_SOURCE_IDS.has(String(s.id)),
         config: identityOf(c).isAdmin ? JSON.parse(String(s.config ?? "{}")) : {},
         items: byId.get(String(s.id))?.n ?? 0,
