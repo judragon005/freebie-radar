@@ -28,6 +28,12 @@ import { ZH_TW_TAXONOMY } from "./i18n/zh-TW/taxonomy.ts";
 import { ZH_TW_CORE } from "./i18n/zh-TW/core.ts";
 import { ZH_TW_APP } from "./i18n/zh-TW/app.ts";
 import { ZH_TW_ITEMVIEW } from "./i18n/zh-TW/itemview.ts";
+import { ZH_TW_PUSH } from "./i18n/zh-TW/push.ts";
+import { ZH_TW_OPS } from "./i18n/zh-TW/ops.ts";
+import { ZH_TW_AI } from "./i18n/zh-TW/ai.ts";
+import { ZH_TW_USERPUSH } from "./i18n/zh-TW/userpush.ts";
+import { ZH_TW_EXTERNAL } from "./i18n/zh-TW/external.ts";
+import { ZH_TW_ADMIN } from "./i18n/zh-TW/admin.ts";
 import { ZH_TW_MISC } from "./i18n/zh-TW/misc.ts";
 import { LANGS, type Lang } from "./i18n/langs.ts";
 
@@ -53,8 +59,14 @@ const ZH_TW: Record<string, string> = {
   ...ZH_TW_TAXONOMY,
   ...ZH_TW_CORE,
   ...ZH_TW_MISC,
+  ...ZH_TW_ADMIN,
   ...ZH_TW_ITEMVIEW,
   ...ZH_TW_APP,
+  ...ZH_TW_PUSH,
+  ...ZH_TW_OPS,
+  ...ZH_TW_AI,
+  ...ZH_TW_USERPUSH,
+  ...ZH_TW_EXTERNAL,
 };
 
 function isLang(value: unknown): value is Lang {

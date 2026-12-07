@@ -13,14 +13,26 @@ import {
 } from "../src/web/src/lib/i18n.ts";
 import { EN_TAXONOMY } from "../src/web/src/lib/i18n/en/taxonomy.ts";
 import { EN_CORE } from "../src/web/src/lib/i18n/en/core.ts";
-import { EN_APP } from "../src/web/src/lib/i18n/en/app.ts";
-import { EN_ITEMVIEW } from "../src/web/src/lib/i18n/en/itemview.ts";
 import { EN_MISC } from "../src/web/src/lib/i18n/en/misc.ts";
+import { EN_ADMIN } from "../src/web/src/lib/i18n/en/admin.ts";
+import { EN_ITEMVIEW } from "../src/web/src/lib/i18n/en/itemview.ts";
+import { EN_APP } from "../src/web/src/lib/i18n/en/app.ts";
+import { EN_PUSH } from "../src/web/src/lib/i18n/en/push.ts";
+import { EN_OPS } from "../src/web/src/lib/i18n/en/ops.ts";
+import { EN_AI } from "../src/web/src/lib/i18n/en/ai.ts";
+import { EN_USERPUSH } from "../src/web/src/lib/i18n/en/userpush.ts";
+import { EN_EXTERNAL } from "../src/web/src/lib/i18n/en/external.ts";
 import { ZH_TW_TAXONOMY } from "../src/web/src/lib/i18n/zh-TW/taxonomy.ts";
 import { ZH_TW_CORE } from "../src/web/src/lib/i18n/zh-TW/core.ts";
-import { ZH_TW_APP } from "../src/web/src/lib/i18n/zh-TW/app.ts";
-import { ZH_TW_ITEMVIEW } from "../src/web/src/lib/i18n/zh-TW/itemview.ts";
 import { ZH_TW_MISC } from "../src/web/src/lib/i18n/zh-TW/misc.ts";
+import { ZH_TW_ADMIN } from "../src/web/src/lib/i18n/zh-TW/admin.ts";
+import { ZH_TW_ITEMVIEW } from "../src/web/src/lib/i18n/zh-TW/itemview.ts";
+import { ZH_TW_APP } from "../src/web/src/lib/i18n/zh-TW/app.ts";
+import { ZH_TW_PUSH } from "../src/web/src/lib/i18n/zh-TW/push.ts";
+import { ZH_TW_OPS } from "../src/web/src/lib/i18n/zh-TW/ops.ts";
+import { ZH_TW_AI } from "../src/web/src/lib/i18n/zh-TW/ai.ts";
+import { ZH_TW_USERPUSH } from "../src/web/src/lib/i18n/zh-TW/userpush.ts";
+import { ZH_TW_EXTERNAL } from "../src/web/src/lib/i18n/zh-TW/external.ts";
 import {
   expiresLabel,
   formatInterval,
@@ -162,10 +174,20 @@ describe("i18n: UI Locale 切换、插值、缺键回退与日期语系", () => 
       setLang("zh-TW");
       assert.equal(reloads, 1);
 
-      // 繁体中文查表、参数插值与缺键回退
+      // 繁体中文查表、参数插值与缺键回退（涵盖 S1 + S2a + S2b 全部面板切片）
       assert.equal(t("刷新数据"), "重新整理資料");
       assert.equal(t("{n} 分钟前", { n: 12 }), "12 分鐘前");
       assert.equal(t("切换界面语言：{lang}", { lang: "简体中文" }), "切換介面語言：简体中文");
+      assert.equal(t("管理区需要密码"), "管理區需要密碼");
+      assert.equal(t("AI 语义审核引擎"), "AI 語意審核引擎");
+      assert.equal(
+        t("已扫描 {n} 条「其它」，成功归类 {m} 条（零 Token）", { n: 10, m: 4 }),
+        "已掃描 10 條「其他」，成功歸類 4 條（0 Token）",
+      );
+      assert.equal(t("已完成 {n}/{m} 个源", { n: 3, m: 5 }), "已完成 3/5 個外部檢索源");
+      assert.equal(t("编辑数据源"), "編輯採集源");
+      assert.equal(t("只推白嫖"), "僅推免費");
+      assert.equal(t("加载个人推送配置中…"), "載入個人推播設定中…");
       assert.equal(t("这是一个不存在的词条：{v}", { v: 42 }), "这是一个不存在的词条：42");
 
       // 切换为英文
@@ -332,13 +354,19 @@ describe("i18n: UI Locale 切换、插值、缺键回退与日期语系", () => 
     }
   });
 
-  test("S1 繁体词典切片对等守卫：5 个主阅读切片 100% 覆盖英文词条、零空字串且占位符全等", () => {
+  test("全量繁体词典契约守卫：全部 11 个切片与合并词典 100% 覆盖英文词条、零空字串且占位符全等", () => {
     const slices: Array<{ name: string; en: Record<string, string>; zhTw: Record<string, string> }> = [
       { name: "taxonomy", en: EN_TAXONOMY, zhTw: ZH_TW_TAXONOMY },
       { name: "core", en: EN_CORE, zhTw: ZH_TW_CORE },
-      { name: "app", en: EN_APP, zhTw: ZH_TW_APP },
-      { name: "itemview", en: EN_ITEMVIEW, zhTw: ZH_TW_ITEMVIEW },
       { name: "misc", en: EN_MISC, zhTw: ZH_TW_MISC },
+      { name: "admin", en: EN_ADMIN, zhTw: ZH_TW_ADMIN },
+      { name: "itemview", en: EN_ITEMVIEW, zhTw: ZH_TW_ITEMVIEW },
+      { name: "app", en: EN_APP, zhTw: ZH_TW_APP },
+      { name: "push", en: EN_PUSH, zhTw: ZH_TW_PUSH },
+      { name: "ops", en: EN_OPS, zhTw: ZH_TW_OPS },
+      { name: "ai", en: EN_AI, zhTw: ZH_TW_AI },
+      { name: "userpush", en: EN_USERPUSH, zhTw: ZH_TW_USERPUSH },
+      { name: "external", en: EN_EXTERNAL, zhTw: ZH_TW_EXTERNAL },
     ];
 
     const placeholders = (text: string): string[] =>
@@ -371,6 +399,39 @@ describe("i18n: UI Locale 切换、插值、缺键回退与日期语系", () => 
       assert.deepEqual(empty, [], `zh-TW/${slice.name}.ts 存在空字串词条`);
       assert.deepEqual(badPlaceholders, [], `zh-TW/${slice.name}.ts 占位符不匹配`);
     }
+
+    const mergedEn: Record<string, string> = {
+      ...EN_TAXONOMY,
+      ...EN_CORE,
+      ...EN_MISC,
+      ...EN_ADMIN,
+      ...EN_ITEMVIEW,
+      ...EN_APP,
+      ...EN_PUSH,
+      ...EN_OPS,
+      ...EN_AI,
+      ...EN_USERPUSH,
+      ...EN_EXTERNAL,
+    };
+    const mergedZhTw: Record<string, string> = {
+      ...ZH_TW_TAXONOMY,
+      ...ZH_TW_CORE,
+      ...ZH_TW_MISC,
+      ...ZH_TW_ADMIN,
+      ...ZH_TW_ITEMVIEW,
+      ...ZH_TW_APP,
+      ...ZH_TW_PUSH,
+      ...ZH_TW_OPS,
+      ...ZH_TW_AI,
+      ...ZH_TW_USERPUSH,
+      ...ZH_TW_EXTERNAL,
+    };
+
+    const mergedEnKeys = Object.keys(mergedEn);
+    assert.equal(mergedEnKeys.length, 1501, "合并英文词典唯一键数应为 1,501");
+
+    const mergedMissing = mergedEnKeys.filter((k) => !(k in mergedZhTw));
+    assert.deepEqual(mergedMissing, [], "合并繁体词典未 100% 覆盖合并英文词典");
   });
 });
 
