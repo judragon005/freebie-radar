@@ -20,6 +20,7 @@ Loaded automatically by `/code-review` (Standards axis). Mechanical rules (typec
 
 - Keep edits to upstream God-Files (`routes.ts`, `App.tsx`, `collectors/index.ts`, `push.ts`, `OpsPanel.tsx`) to minimal thin delegations into new focused modules (`egress-guard.ts`, `visibility.ts`, `finalize.ts`).
 - Consolidate repeated route/transport boilerplate (such as `viewerVisibility`, `execCurl`, `sendJson`) within the files touched by a change, and omit speculative parameters or hooks with zero callers.
+- When splitting an authority or lifecycle ID set (e.g., `BUILTIN_SOURCE_IDS` vs `MANAGED_SOURCE_IDS`), audit every API serializer (`routes.ts`) and verify branch reachability in tests so security exemptions and UI delete-protection flags stay aligned.
 
 ## 5. Disabled-Schedule Queue Safety & Upstream Rule Freezing
 

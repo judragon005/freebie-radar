@@ -1,12 +1,4 @@
-import type { Collector, SourceSeed } from "../collectors/types.ts";
-
-/**
- * Fork 專屬自訂採集驅動（預留掛鉤）。
- *
- * 未來若需支援無原生 RSS 之站點（如 PTT Web），於此陣列註冊新 Collector，
- * 無須再修改上游 collectors/index.ts。
- */
-export const CUSTOM_COLLECTORS: Collector[] = [];
+import type { SourceSeed } from "../collectors/types.ts";
 
 /**
  * Fork 版控採集源（Fork Source）清單。

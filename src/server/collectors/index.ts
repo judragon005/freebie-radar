@@ -39,7 +39,7 @@ import { cookieIngestCollector } from "./cookie.ts";
 import { ngaCollector } from "./nga.ts";
 import { biliCollector } from "./bili.ts";
 import { weiboCollector } from "./weibo.ts";
-import { CUSTOM_COLLECTORS, CUSTOM_SEEDS } from "../custom/sources.ts";
+import { CUSTOM_SEEDS } from "../custom/sources.ts";
 import type { Collector, RawItem, SourceSeed } from "./types.ts";
 import { getSourceHints, getManualClassification } from "../source-settings.ts";
 export { getSourceHints } from "../source-settings.ts";
@@ -47,7 +47,7 @@ export { getSourceHints } from "../source-settings.ts";
 export const COLLECTORS: Collector[] = [
   mockCollector, linuxdoCollector, v2exCollector, githubCollector, rssCollector, telegramCollector,
   gamerpowerCollector, epicCollector, gogCollector, steamCollector, cheapsharkCollector, bskyCollector, openrouterCollector, cctvCollector, cookieIngestCollector,
-  ngaCollector, biliCollector, weiboCollector, ...CUSTOM_COLLECTORS,
+  ngaCollector, biliCollector, weiboCollector,
 ];
 const BY_KIND = new Map(COLLECTORS.map((c) => [c.kind, c]));
 

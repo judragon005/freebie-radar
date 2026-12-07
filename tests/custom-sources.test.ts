@@ -2,6 +2,7 @@ process.env.DATABASE_PATH = ":memory:";
 
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
+import { Hono } from "hono";
 import type { HttpClient } from "../src/server/http.ts";
 import { CATEGORY_KEYS } from "../src/shared/taxonomy.ts";
 
@@ -16,7 +17,8 @@ const {
   ensureSources,
   runSource,
 } = await import("../src/server/collectors/index.ts");
-const { CUSTOM_COLLECTORS, CUSTOM_SEEDS } = await import("../src/server/custom/sources.ts");
+const { CUSTOM_SEEDS } = await import("../src/server/custom/sources.ts");
+const { registerApi } = await import("../src/server/routes.ts");
 
 before(() => {
   migrate();
@@ -26,13 +28,11 @@ after(() => {
   closeDb();
 });
 
-test("S1: 獨立模組匯出首波 4 條台灣 Fork Source 與預留空驅動清單，且上游 SEEDS 不受汙染", () => {
+test("S1: 獨立模組匯出首波 4 條台灣 Fork Source，且上游 SEEDS 不受汙染", () => {
   assert.deepEqual(
     CUSTOM_SEEDS.map((s) => s.id),
     ["tw-briian", "tw-mrmad", "tw-ithome", "tw-technews"],
   );
-  assert.ok(Array.isArray(CUSTOM_COLLECTORS));
-  assert.equal(CUSTOM_COLLECTORS.length, 0);
 
   for (const s of CUSTOM_SEEDS) {
     assert.equal(BUILTIN_SOURCE_IDS.has(s.id), false, `Fork Source ${s.id} 不得列入上游 BUILTIN_SOURCE_IDS（以維持 egressGuard 開啟）`);
@@ -40,6 +40,28 @@ test("S1: 獨立模組匯出首波 4 條台灣 Fork Source 與預留空驅動清
     assert.equal(SEEDS.some((u) => u.id === s.id), false, `上游 SEEDS 不得包含 Fork Source ${s.id}`);
   }
   assert.ok(COLLECTORS.some((c) => c.kind === "rss"));
+});
+
+test("S1: /api/sources 對 Fork Source 回傳 builtIn=true（隱藏刪除鈕），對動態自訂 RSS 回傳 builtIn=false", async () => {
+  ensureSources();
+  const dynamicId = addCustomRssSource({
+    name: "UI BuiltIn Flag Probe",
+    url: "https://example.com/ui-probe.xml",
+  });
+  try {
+    const app = new Hono();
+    registerApi(app);
+    const res = await app.request("/api/sources");
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { sources: Array<{ id: string; builtIn: boolean }> };
+    const byId = new Map(body.sources.map((s) => [s.id, s]));
+    for (const s of CUSTOM_SEEDS) {
+      assert.equal(byId.get(s.id)?.builtIn, true, `/api/sources 應將 Fork Source ${s.id} 標記為 builtIn=true`);
+    }
+    assert.equal(byId.get(dynamicId)?.builtIn, false, "動態自訂 RSS 應標記為 builtIn=false");
+  } finally {
+    deleteCustomSource(dynamicId);
+  }
 });
 
 test("S1: ensureSources 自動同步 4 條 Fork Source 並保留管理員手動啟停開關", () => {

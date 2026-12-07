@@ -49,6 +49,7 @@ import { isPublicSite, siteMode } from "./config.ts";
 import {
   addCustomRssSource,
   BUILTIN_SOURCE_IDS,
+  MANAGED_SOURCE_IDS,
   deleteCustomSource,
   ingestItems,
   markSourceFailure,
@@ -1152,7 +1153,7 @@ const fetchLimit = Math.min(Math.max(offset + limit * 3, 240), 600);
           last_run_at: s.last_run_at, last_status: s.last_status,
         }),
         enabled: s.enabled === 1,
-        builtIn: BUILTIN_SOURCE_IDS.has(String(s.id)),
+        builtIn: MANAGED_SOURCE_IDS.has(String(s.id)),
         config: identityOf(c).isAdmin ? JSON.parse(String(s.config ?? "{}")) : {},
         items: byId.get(String(s.id))?.n ?? 0,
         latest_item_at: byId.get(String(s.id))?.last_published ?? null,
