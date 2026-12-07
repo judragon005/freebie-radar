@@ -484,6 +484,22 @@ describe("cookieIngestCollector", () => {
       assert.deepEqual(res.items[0]!.tags, ["xhs", "cookie-vps"]);
       assert.equal(res.items[1]!.externalId, "https://www.xiaohongshu.com/explore/3");
 
+      // 1b) PRIVATE_EGRESS_HOSTS 为空时，通过 COOKIE_RUNNER_URL 隐式白名单放行回环执行器
+      (config as { privateEgressHosts: string[] }).privateEgressHosts = [];
+      (config as { cookieRunnerUrl: string }).cookieRunnerUrl = `http://127.0.0.1:${runnerPort}`;
+      updateCookieSettings({
+        runnerUrl: `http://127.0.0.1:${runnerPort}`,
+        cookies: { xhs: "web_session=abc123; a1=xyz" },
+      });
+      captured.length = 0;
+      const resImplicit = await cookieIngestCollector.collect(
+        makeCtx(client, { sourceId: "xhs-search", maxItems: 10 }),
+      );
+      assert.equal(captured.length, 1);
+      assert.equal(captured[0]?.method, "POST");
+      assert.equal(captured[0]?.url, "/collect");
+      assert.equal(resImplicit.items.length, 2);
+
       // 2) needLogin=true 错误语义
       runnerMode = "needLogin";
       await assert.rejects(

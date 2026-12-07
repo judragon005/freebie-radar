@@ -20,6 +20,13 @@ const { ItemClassificationEditor } = (await tsImport(
   import.meta.url,
 )) as typeof import("../src/web/src/components/ItemClassificationEditor.tsx");
 
+function extractButtonAttrs(html: string, label: string): string {
+  const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = html.match(new RegExp(`<button\\b([^>]*)>(?:(?!</button>)[\\s\\S])*${escaped}</button>`));
+  assert.ok(match, `预期存在包含「${label}」的 <button> 标签`);
+  return match[1] ?? "";
+}
+
 function makeItem(overrides: Partial<Item> = {}): Item {
   return {
     id: 101,
@@ -93,7 +100,9 @@ describe("AdminGate: 管理区域名准入、校验门禁与密码墙边界", ()
     assert.match(html, /ADMIN_TOKEN/);
     assert.match(html, /type="password"/);
     assert.match(html, /placeholder="管理密码"/);
-    assert.match(html, /<button[^>]*type="submit"[^>]*disabled=""[^>]*>.*进入管理区<\/button>/);
+    const submitAttrs = extractButtonAttrs(html, "进入管理区");
+    assert.match(submitAttrs, /\btype="submit"/);
+    assert.match(submitAttrs, /\bdisabled(?:=""|\b)/);
     assert.match(html, /凭据仅保存在当前标签页/);
   });
 });
@@ -132,9 +141,14 @@ describe("WorkspaceScopeBar: Personal Scope 与 Site Scope 权限边界与语义
     assert.match(html, /仅当前账号/);
     assert.match(html, /这里设置你的通知规则/);
     assert.match(html, /配置通知渠道/);
-    assert.match(html, /role="group"[^>]*aria-label="切换设置范围"/);
-    assert.match(html, /<button[^>]*aria-pressed="true"[^>]*>我的账号<\/button>/);
-    assert.match(html, /<button[^>]*aria-pressed="false"[^>]*disabled=""[^>]*>全站设置<\/button>/);
+    const groupMatch = html.match(/<div\b([^>]*\brole="group"[^>]*)>/);
+    assert.ok(groupMatch, '预期存在 role="group" 切换容器');
+    assert.match(groupMatch[1] ?? "", /\baria-label="切换设置范围"/);
+    const personalBtnAttrs = extractButtonAttrs(html, "我的账号");
+    assert.match(personalBtnAttrs, /\baria-pressed="true"/);
+    const siteBtnAttrs = extractButtonAttrs(html, "全站设置");
+    assert.match(siteBtnAttrs, /\baria-pressed="false"/);
+    assert.match(siteBtnAttrs, /\bdisabled(?:=""|\b)/);
   });
 
   test("Site Scope + push + siteAllowed=true：隐藏个人通知渠道入口，全站设置按钮激活且非禁用", () => {

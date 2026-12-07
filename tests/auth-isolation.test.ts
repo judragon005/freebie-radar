@@ -251,6 +251,13 @@ test("ADMIN_TOKEN 與 OAuth 使用者工作階段嚴格正交隔離，且受 ADM
   assert.equal(onlyAdmin.user, null);
   assert.equal(onlyAdmin.isAdmin, true);
 
+  // 2b) 雙向正交驗證：僅攜帶合法 ADMIN_TOKEN（無 OAuth Cookie）存取個人介面必回傳 401
+  const adminOnPersonal = await app.request("http://localhost/api/me/rss-token/reset", {
+    method: "POST",
+    headers: validAdmin,
+  });
+  assert.equal(adminOnPersonal.status, 401);
+
   // 3) 兩者同時攜帶：各自獨立生效
   const both = (await (await app.request("http://localhost/api/auth/me", {
     headers: { cookie: bobCookie, ...validAdmin },

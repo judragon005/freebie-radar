@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { afterEach, test } from "node:test";
+import { afterEach, mock, test } from "node:test";
 
 const { config } = await import("../src/server/config.ts");
 const mutableConfig = config as { -readonly [K in keyof typeof config]: typeof config[K] };
@@ -98,6 +98,37 @@ test("Telegram sendTelegramWith / sendTelegram：HTTP 錯誤碼分類、超長�
   }) as typeof fetch;
   await assert.rejects(() => sendTelegram("ping"), /Telegram HTTP 400 Bad Request: chat_id is empty/);
   assert.equal((JSON.parse(seenBody) as { chat_id: string }).chat_id, "");
+});
+
+test("Telegram sendTelegramWith / detectTelegramChatIds：傳遞 AbortSignal 超時控制並正確傳播 TimeoutError / AbortError", async () => {
+  mutableConfig.telegramProxy = "";
+  mutableConfig.telegramApiBase = "https://tg.example.test";
+
+  // 1) sendTelegramWith 必傳遞有效 AbortSignal，且 TimeoutError 原樣傳播
+  let sendSignal: AbortSignal | null | undefined;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    sendSignal = init?.signal;
+    throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+  }) as typeof fetch;
+  await assert.rejects(
+    () => sendTelegramWith({ botToken: "tok", chatId: "123" }, "timeout-check"),
+    (err: unknown) => err instanceof DOMException && err.name === "TimeoutError",
+  );
+  assert.ok(sendSignal instanceof AbortSignal, "sendTelegramWith 必須傳遞 AbortSignal 給 fetch");
+  assert.equal(sendSignal.aborted, false);
+
+  // 2) detectTelegramChatIds 必傳遞有效 AbortSignal，且 AbortError 原樣傳播
+  let detectSignal: AbortSignal | null | undefined;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    detectSignal = init?.signal;
+    throw new DOMException("The operation was aborted", "AbortError");
+  }) as typeof fetch;
+  await assert.rejects(
+    () => detectTelegramChatIds("tok"),
+    (err: unknown) => err instanceof DOMException && err.name === "AbortError",
+  );
+  assert.ok(detectSignal instanceof AbortSignal, "detectTelegramChatIds 必須傳遞 AbortSignal 給 fetch");
+  assert.equal(detectSignal.aborted, false);
 });
 
 test("Telegram detectTelegramChatIds：解析 message 與 channel_post、去重與錯誤回報", async () => {
@@ -282,4 +313,51 @@ test("FlareSolverr：會話失效自動重建、一般失敗降級無會話請�
   // 情境 4：FlareSolverr 回傳非 JSON 時拋出明確錯誤
   globalThis.fetch = (async () => new Response("<html>502 Bad Gateway</html>", { status: 502 })) as typeof fetch;
   await assert.rejects(() => flaresolverrGet("https://bad.test"), /FlareSolverr 返回非 JSON \(502\)/);
+});
+
+test("FlareSolverr：閒置超過 90 秒自動觸發 sessions.destroy 釋放瀏覽器會話（mock.timers 零真實等待）", async () => {
+  mutableConfig.flaresolverrUrl = "http://flare.local:8191/v1";
+  mutableConfig.flaresolverrTimeoutMs = 5_000;
+
+  const cmds: string[] = [];
+  let resolveDestroy!: () => void;
+  const destroyCalled = new Promise<void>((resolve) => {
+    resolveDestroy = resolve;
+  });
+
+  mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  try {
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      const cmd = String(body.cmd ?? "");
+      cmds.push(cmd);
+      if (cmd === "sessions.create") {
+        return new Response(JSON.stringify({ status: "ok", session: "radar" }), { status: 200 });
+      }
+      if (cmd === "sessions.destroy") {
+        resolveDestroy();
+        return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({ status: "ok", solution: { status: 200, url: "https://idle.test", response: "ok" } }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    const res = await flaresolverrGet("https://idle.test");
+    assert.equal(res.status, 200);
+    assert.deepEqual(cmds, ["sessions.create", "request.get"]);
+
+    // 推進 89 秒：尚未到達 90 秒閒置門檻，不應銷毀
+    mock.timers.tick(89_000);
+    assert.equal(cmds.includes("sessions.destroy"), false);
+
+    // 再推進 2 秒（累計 91 秒 > 90 秒）：自動觸發 sessions.destroy
+    mock.timers.tick(2_000);
+    await destroyCalled;
+    assert.deepEqual(cmds, ["sessions.create", "request.get", "sessions.destroy"]);
+  } finally {
+    mock.timers.reset();
+    await releaseFlareSession();
+  }
 });

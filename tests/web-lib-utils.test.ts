@@ -304,9 +304,36 @@ describe("sources: 分组、相对时间、过期倒数与采集间隔格式化"
       assert.equal(timeAgo(new Date(fixedNow - 5 * 3_600_000).toISOString()), "5 小时前");
       assert.equal(timeAgo(new Date(fixedNow - 7 * 86_400_000).toISOString()), "7 天前");
 
-      // 超过 30 天回退为当前语系日期字符串
-      const oldIso = "2026-04-01T00:00:00.000Z";
-      assert.equal(timeAgo(oldIso), new Date(oldIso).toLocaleDateString(dateLocale()));
+      // 超过 30 天回退为当前语系日期字符串（独立断言年月日与中英语系差异，避免同义反复）
+      const oldIso = "2026-04-01T12:00:00.000Z";
+      const prevLang = getLang();
+      const restore = stubGlobals({
+        window: {
+          localStorage: makeStorage(),
+          location: { href: "https://radar.example/", search: "", reload: () => {} },
+          history: { state: null, replaceState: () => {} },
+        },
+        document: { documentElement: { lang: "" } },
+      });
+      try {
+        setLang("zh");
+        const zhDate = timeAgo(oldIso);
+        assert.match(zhDate, /2026/);
+        assert.match(zhDate, /(?:0?4)/);
+        assert.match(zhDate, /(?:0?1)/);
+        assert.doesNotMatch(zhDate, /天前|小时前|分钟前/);
+
+        setLang("en");
+        const enDate = timeAgo(oldIso);
+        assert.match(enDate, /2026/);
+        assert.match(enDate, /(?:0?4)/);
+        assert.match(enDate, /(?:0?1)/);
+        assert.doesNotMatch(enDate, /ago/);
+        assert.notEqual(zhDate, enDate, "zh-CN 与 en-US 的本地化日期格式应有差异");
+      } finally {
+        setLang(prevLang);
+        restore();
+      }
     } finally {
       Date.now = origNow;
     }
