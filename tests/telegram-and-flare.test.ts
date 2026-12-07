@@ -315,7 +315,7 @@ test("FlareSolverr：會話失效自動重建、一般失敗降級無會話請�
   await assert.rejects(() => flaresolverrGet("https://bad.test"), /FlareSolverr 返回非 JSON \(502\)/);
 });
 
-test("FlareSolverr：閒置超過 90 秒自動觸發 sessions.destroy 釋放瀏覽器會話（mock.timers 零真實等待）", async () => {
+test("FlareSolverr：閒置超過 15 分鐘自動觸發 sessions.destroy 釋放瀏覽器會話（mock.timers 零真實等待）", async () => {
   mutableConfig.flaresolverrUrl = "http://flare.local:8191/v1";
   mutableConfig.flaresolverrTimeoutMs = 5_000;
 
@@ -348,11 +348,11 @@ test("FlareSolverr：閒置超過 90 秒自動觸發 sessions.destroy 釋放瀏�
     assert.equal(res.status, 200);
     assert.deepEqual(cmds, ["sessions.create", "request.get"]);
 
-    // 推進 89 秒：尚未到達 90 秒閒置門檻，不應銷毀
-    mock.timers.tick(89_000);
+    // 推進 899 秒：尚未到達 15 分鐘（900s）閒置門檻，不應銷毀
+    mock.timers.tick(899_000);
     assert.equal(cmds.includes("sessions.destroy"), false);
 
-    // 再推進 2 秒（累計 91 秒 > 90 秒）：自動觸發 sessions.destroy
+    // 再推進 2 秒（累計 901 秒 > 900 秒）：自動觸發 sessions.destroy
     mock.timers.tick(2_000);
     await destroyCalled;
     assert.deepEqual(cmds, ["sessions.create", "request.get", "sessions.destroy"]);
