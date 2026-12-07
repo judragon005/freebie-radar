@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { tsImport } from "tsx/esm/api";
 import {
   applyDocumentLang,
@@ -11,6 +13,28 @@ import {
   tr,
   type Lang,
 } from "../src/web/src/lib/i18n.ts";
+import { EN_TAXONOMY } from "../src/web/src/lib/i18n/en/taxonomy.ts";
+import { EN_CORE } from "../src/web/src/lib/i18n/en/core.ts";
+import { EN_MISC } from "../src/web/src/lib/i18n/en/misc.ts";
+import { EN_ADMIN } from "../src/web/src/lib/i18n/en/admin.ts";
+import { EN_ITEMVIEW } from "../src/web/src/lib/i18n/en/itemview.ts";
+import { EN_APP } from "../src/web/src/lib/i18n/en/app.ts";
+import { EN_PUSH } from "../src/web/src/lib/i18n/en/push.ts";
+import { EN_OPS } from "../src/web/src/lib/i18n/en/ops.ts";
+import { EN_AI } from "../src/web/src/lib/i18n/en/ai.ts";
+import { EN_USERPUSH } from "../src/web/src/lib/i18n/en/userpush.ts";
+import { EN_EXTERNAL } from "../src/web/src/lib/i18n/en/external.ts";
+import { ZH_TW_TAXONOMY } from "../src/web/src/lib/i18n/zh-TW/taxonomy.ts";
+import { ZH_TW_CORE } from "../src/web/src/lib/i18n/zh-TW/core.ts";
+import { ZH_TW_MISC } from "../src/web/src/lib/i18n/zh-TW/misc.ts";
+import { ZH_TW_ADMIN } from "../src/web/src/lib/i18n/zh-TW/admin.ts";
+import { ZH_TW_ITEMVIEW } from "../src/web/src/lib/i18n/zh-TW/itemview.ts";
+import { ZH_TW_APP } from "../src/web/src/lib/i18n/zh-TW/app.ts";
+import { ZH_TW_PUSH } from "../src/web/src/lib/i18n/zh-TW/push.ts";
+import { ZH_TW_OPS } from "../src/web/src/lib/i18n/zh-TW/ops.ts";
+import { ZH_TW_AI } from "../src/web/src/lib/i18n/zh-TW/ai.ts";
+import { ZH_TW_USERPUSH } from "../src/web/src/lib/i18n/zh-TW/userpush.ts";
+import { ZH_TW_EXTERNAL } from "../src/web/src/lib/i18n/zh-TW/external.ts";
 import {
   expiresLabel,
   formatInterval,
@@ -92,7 +116,11 @@ describe("i18n: UI Locale 切换、插值、缺键回退与日期语系", () => 
   test("默认中文下保留原文、支持占位插值且 tr 与 t 等价", () => {
     assert.equal(getLang(), "zh");
     assert.equal(dateLocale(), "zh-CN");
-    assert.deepEqual(LANGS.map((l) => l.key), ["zh", "en"]);
+    assert.deepEqual(LANGS, [
+      { key: "zh-TW", label: "繁體中文", short: "繁" },
+      { key: "zh", label: "简体中文", short: "简" },
+      { key: "en", label: "English", short: "EN" },
+    ]);
     assert.equal(tr, t);
 
     assert.equal(t("刚刚"), "刚刚");
@@ -100,7 +128,7 @@ describe("i18n: UI Locale 切换、插值、缺键回退与日期语系", () => 
     assert.equal(t("未提供的占位 {missing} 保持原样", {}), "未提供的占位 {missing} 保持原样");
   });
 
-  test("setLang 切换中英、同步 <html lang>、更新 URL ?lang= 并触发重载；同语系为幂等空操作", () => {
+  test("setLang 切换简/繁/英、同步 <html lang>、更新 URL ?lang= 并触发重载；同语系为幂等空操作", () => {
     const storage = makeStorage();
     const htmlEl = { lang: "" };
     let reloads = 0;
@@ -135,13 +163,42 @@ describe("i18n: UI Locale 切换、插值、缺键回退与日期语系", () => 
       assert.equal(reloads, 0);
       assert.equal(storage.map.has("radar.lang"), false);
 
+      // 切换为繁体中文
+      setLang("zh-TW");
+      assert.equal(getLang(), "zh-TW");
+      assert.equal(dateLocale(), "zh-TW");
+      assert.equal(htmlEl.lang, "zh-TW");
+      assert.equal(storage.map.get("radar.lang"), "zh-TW");
+      assert.equal(reloads, 1);
+      assert.equal(replacedUrls.at(-1), "https://radar.example/?preset=free&lang=zh-TW#feed");
+
+      // 繁体中文同语系切换幂等
+      setLang("zh-TW");
+      assert.equal(reloads, 1);
+
+      // 繁体中文查表、参数插值与缺键回退（涵盖 S1 + S2a + S2b 全部面板切片）
+      assert.equal(t("刷新数据"), "重新整理資料");
+      assert.equal(t("{n} 分钟前", { n: 12 }), "12 分鐘前");
+      assert.equal(t("切换界面语言：{lang}", { lang: "简体中文" }), "切換介面語言：简体中文");
+      assert.equal(t("管理区需要密码"), "管理區需要密碼");
+      assert.equal(t("AI 语义审核引擎"), "AI 語意審核引擎");
+      assert.equal(
+        t("已扫描 {n} 条「其它」，成功归类 {m} 条（零 Token）", { n: 10, m: 4 }),
+        "已掃描 10 條「其他」，成功歸類 4 條（0 Token）",
+      );
+      assert.equal(t("已完成 {n}/{m} 个源", { n: 3, m: 5 }), "已完成 3/5 個外部檢索源");
+      assert.equal(t("编辑数据源"), "編輯採集源");
+      assert.equal(t("只推白嫖"), "僅推免費");
+      assert.equal(t("加载个人推送配置中…"), "載入個人推播設定中…");
+      assert.equal(t("这是一个不存在的词条：{v}", { v: 42 }), "这是一个不存在的词条：42");
+
       // 切换为英文
       setLang("en");
       assert.equal(getLang(), "en");
       assert.equal(dateLocale(), "en-US");
       assert.equal(htmlEl.lang, "en");
       assert.equal(storage.map.get("radar.lang"), "en");
-      assert.equal(reloads, 1);
+      assert.equal(reloads, 2);
       assert.equal(replacedUrls.at(-1), "https://radar.example/?preset=free&lang=en#feed");
 
       // 英文查表、参数插值与缺键回退
@@ -157,8 +214,8 @@ describe("i18n: UI Locale 切换、插值、缺键回退与日期语系", () => 
       assert.equal(dateLocale(), "zh-CN");
       assert.equal(htmlEl.lang, "zh-CN");
       assert.equal(storage.map.get("radar.lang"), "zh");
-      assert.equal(reloads, 2);
-      assert.equal(replacedUrls.length, 1);
+      assert.equal(reloads, 3);
+      assert.equal(replacedUrls.length, 2);
 
       // applyDocumentLang 可单独把当前语言同步到 documentElement
       htmlEl.lang = "";
@@ -172,7 +229,7 @@ describe("i18n: UI Locale 切换、插值、缺键回退与日期语系", () => 
     }
   });
 
-  test("初始化 detectLang 优先级：URL ?lang= > localStorage > navigator.language > 默认 zh", async () => {
+  test("初始化 detectLang 优先级：URL ?lang= > localStorage > navigator.language（含繁体前綴）> 默认 zh", async () => {
     type I18nMod = { getLang: () => Lang; dateLocale: () => string };
 
     // 1. URL ?lang=en 优先于 localStorage 的 zh，并回写 localStorage
@@ -195,7 +252,49 @@ describe("i18n: UI Locale 切换、插值、缺键回退与日期语系", () => 
       }
     }
 
-    // 2. 无 URL 参数时读取 localStorage
+    // 1b. URL ?lang=zh-TW 优先于 localStorage 的 zh，并回写 localStorage
+    {
+      const storage = makeStorage({ "radar.lang": "zh" });
+      const restore = stubGlobals({
+        window: {
+          location: { search: "?lang=zh-TW" },
+          localStorage: storage,
+          navigator: { language: "en-US" },
+        },
+      });
+      try {
+        const mod = (await tsImport("../src/web/src/lib/i18n.ts?detect=url-zhtw", import.meta.url)) as I18nMod;
+        assert.equal(mod.getLang(), "zh-TW");
+        assert.equal(mod.dateLocale(), "zh-TW");
+        assert.equal(storage.map.get("radar.lang"), "zh-TW");
+      } finally {
+        restore();
+      }
+    }
+
+    // 1c. 隐私模式下 localStorage.setItem 抛错时，URL ?lang=zh-TW 仍生效
+    {
+      const storage = makeStorage({}, { throwOnSet: true });
+      const restore = stubGlobals({
+        window: {
+          location: { search: "?lang=zh-TW" },
+          localStorage: storage,
+          navigator: { language: "en-US" },
+        },
+      });
+      try {
+        const mod = (await tsImport(
+          "../src/web/src/lib/i18n.ts?detect=url-zhtw-throw-set",
+          import.meta.url,
+        )) as I18nMod;
+        assert.equal(mod.getLang(), "zh-TW");
+        assert.equal(mod.dateLocale(), "zh-TW");
+      } finally {
+        restore();
+      }
+    }
+
+    // 2. 无 URL 参数时读取 localStorage（含 zh-TW）
     {
       const storage = makeStorage({ "radar.lang": "en" });
       const restore = stubGlobals({
@@ -213,24 +312,54 @@ describe("i18n: UI Locale 切换、插值、缺键回退与日期语系", () => 
       }
     }
 
-    // 3. 无 URL / storage 时非中文浏览器回落英文，隐私模式抛错回落 zh
     {
-      const storage = makeStorage();
+      const storage = makeStorage({ "radar.lang": "zh-TW" });
       const restore = stubGlobals({
         window: {
           location: { search: "" },
           localStorage: storage,
-          navigator: { language: "en-GB" },
+          navigator: { language: "en-US" },
         },
       });
       try {
-        const mod = (await tsImport("../src/web/src/lib/i18n.ts?detect=nav", import.meta.url)) as I18nMod;
-        assert.equal(mod.getLang(), "en");
+        const mod = (await tsImport("../src/web/src/lib/i18n.ts?detect=storage-zhtw", import.meta.url)) as I18nMod;
+        assert.equal(mod.getLang(), "zh-TW");
+        assert.equal(mod.dateLocale(), "zh-TW");
       } finally {
         restore();
       }
     }
 
+    // 3. 无 URL / storage 时依据 navigator.language 分流：繁体前綴 → zh-TW、其余中文 → zh、非中文 → en
+    const navCases: Array<{ tag: string; expected: Lang; locale: string }> = [
+      { tag: "zh-TW", expected: "zh-TW", locale: "zh-TW" },
+      { tag: "zh-HK", expected: "zh-TW", locale: "zh-TW" },
+      { tag: "zh-MO", expected: "zh-TW", locale: "zh-TW" },
+      { tag: "zh-Hant", expected: "zh-TW", locale: "zh-TW" },
+      { tag: "zh-Hant-TW", expected: "zh-TW", locale: "zh-TW" },
+      { tag: "zh-CN", expected: "zh", locale: "zh-CN" },
+      { tag: "zh-SG", expected: "zh", locale: "zh-CN" },
+      { tag: "en-GB", expected: "en", locale: "en-US" },
+    ];
+    for (const c of navCases) {
+      const storage = makeStorage();
+      const restore = stubGlobals({
+        window: {
+          location: { search: "" },
+          localStorage: storage,
+          navigator: { language: c.tag },
+        },
+      });
+      try {
+        const mod = (await tsImport(`../src/web/src/lib/i18n.ts?detect=nav-${c.tag}`, import.meta.url)) as I18nMod;
+        assert.equal(mod.getLang(), c.expected, `navigator.language=${c.tag} 应解析为 ${c.expected}`);
+        assert.equal(mod.dateLocale(), c.locale, `navigator.language=${c.tag} 日期语系应为 ${c.locale}`);
+      } finally {
+        restore();
+      }
+    }
+
+    // 4. 隐私模式抛错回落 zh
     {
       const storage = makeStorage({}, { throwOnGet: true });
       const restore = stubGlobals({
@@ -243,6 +372,102 @@ describe("i18n: UI Locale 切换、插值、缺键回退与日期语系", () => 
       try {
         const mod = (await tsImport("../src/web/src/lib/i18n.ts?detect=err", import.meta.url)) as I18nMod;
         assert.equal(mod.getLang(), "zh");
+      } finally {
+        restore();
+      }
+    }
+  });
+
+  test("全量繁体词典契约守卫：全部 11 个切片与合并词典 100% 覆盖英文词条、零空字串且占位符全等", () => {
+    const slices: Array<{ name: string; en: Record<string, string>; zhTw: Record<string, string> }> = [
+      { name: "taxonomy", en: EN_TAXONOMY, zhTw: ZH_TW_TAXONOMY },
+      { name: "core", en: EN_CORE, zhTw: ZH_TW_CORE },
+      { name: "misc", en: EN_MISC, zhTw: ZH_TW_MISC },
+      { name: "admin", en: EN_ADMIN, zhTw: ZH_TW_ADMIN },
+      { name: "itemview", en: EN_ITEMVIEW, zhTw: ZH_TW_ITEMVIEW },
+      { name: "app", en: EN_APP, zhTw: ZH_TW_APP },
+      { name: "push", en: EN_PUSH, zhTw: ZH_TW_PUSH },
+      { name: "ops", en: EN_OPS, zhTw: ZH_TW_OPS },
+      { name: "ai", en: EN_AI, zhTw: ZH_TW_AI },
+      { name: "userpush", en: EN_USERPUSH, zhTw: ZH_TW_USERPUSH },
+      { name: "external", en: EN_EXTERNAL, zhTw: ZH_TW_EXTERNAL },
+    ];
+
+    const placeholders = (text: string): string[] =>
+      [...new Set([...text.matchAll(/\{(\w+)\}/g)].map((m) => m[1]!))].sort();
+
+    for (const slice of slices) {
+      const enKeys = Object.keys(slice.en);
+      const missing: string[] = [];
+      const empty: string[] = [];
+      const badPlaceholders: string[] = [];
+
+      for (const key of enKeys) {
+        if (!(key in slice.zhTw)) {
+          missing.push(key);
+          continue;
+        }
+        const val = slice.zhTw[key]!;
+        if (val.trim().length === 0) {
+          empty.push(key);
+          continue;
+        }
+        const expectedPh = placeholders(key);
+        const actualPh = placeholders(val);
+        if (JSON.stringify(expectedPh) !== JSON.stringify(actualPh)) {
+          badPlaceholders.push(`${key} (expected ${JSON.stringify(expectedPh)}, got ${JSON.stringify(actualPh)})`);
+        }
+      }
+
+      assert.deepEqual(missing, [], `zh-TW/${slice.name}.ts 缺少词条`);
+      assert.deepEqual(empty, [], `zh-TW/${slice.name}.ts 存在空字串词条`);
+      assert.deepEqual(badPlaceholders, [], `zh-TW/${slice.name}.ts 占位符不匹配`);
+    }
+
+    const mergedEn: Record<string, string> = {};
+    const mergedZhTw: Record<string, string> = {};
+    for (const slice of slices) {
+      Object.assign(mergedEn, slice.en);
+      Object.assign(mergedZhTw, slice.zhTw);
+    }
+
+    const mergedEnKeys = Object.keys(mergedEn);
+    assert.ok(mergedEnKeys.length > 0, "合并英文词典应包含有效词条");
+
+    const mergedMissing = mergedEnKeys.filter((k) => !(k in mergedZhTw));
+    assert.deepEqual(mergedMissing, [], "合并繁体词典未 100% 覆盖合并英文词典");
+  });
+
+  test("LangSwitch 在 zh-TW / zh / en 下渲染当前语系缩写与三态循环目标提示", async () => {
+    const cases: Array<{ lang: Lang; short: string; nextLabel: string }> = [
+      { lang: "zh-TW", short: "繁", nextLabel: "切換介面語言：简体中文" },
+      { lang: "zh", short: "简", nextLabel: "切换界面语言：English" },
+      { lang: "en", short: "EN", nextLabel: "Switch UI language: 繁體中文" },
+    ];
+
+    for (const c of cases) {
+      const restore = stubGlobals({
+        window: {
+          localStorage: makeStorage(),
+          location: { href: `https://radar.example/?lang=${c.lang}`, search: `?lang=${c.lang}`, reload: () => {} },
+          history: { state: null, replaceState: () => {} },
+          navigator: { language: "zh-CN" },
+        },
+        document: { documentElement: { lang: "" } },
+      });
+
+      try {
+        const { LangSwitch } = (await tsImport(
+          `../src/web/src/components/LangSwitch.tsx?lang=${c.lang}`,
+          import.meta.url,
+        )) as typeof import("../src/web/src/components/LangSwitch.tsx");
+        const html = renderToStaticMarkup(createElement(LangSwitch));
+        assert.match(html, new RegExp(`>${c.short}</span>`), `lang=${c.lang} 应显示缩写 ${c.short}`);
+        assert.ok(html.includes(`title="${c.nextLabel}"`), `lang=${c.lang} title 应指向下一语系: ${c.nextLabel}`);
+        assert.ok(
+          html.includes(`aria-label="${c.nextLabel}"`),
+          `lang=${c.lang} aria-label 应指向下一语系: ${c.nextLabel}`,
+        );
       } finally {
         restore();
       }
@@ -323,6 +548,13 @@ describe("sources: 分组、相对时间、过期倒数与采集间隔格式化"
         assert.match(zhDate, /(?:0?1)/);
         assert.doesNotMatch(zhDate, /天前|小时前|分钟前/);
 
+        setLang("zh-TW");
+        const zhTwDate = timeAgo(oldIso);
+        assert.match(zhTwDate, /2026/);
+        assert.match(zhTwDate, /(?:0?4)/);
+        assert.match(zhTwDate, /(?:0?1)/);
+        assert.doesNotMatch(zhTwDate, /天前|小時前|分鐘前/);
+
         setLang("en");
         const enDate = timeAgo(oldIso);
         assert.match(enDate, /2026/);
@@ -330,6 +562,7 @@ describe("sources: 分组、相对时间、过期倒数与采集间隔格式化"
         assert.match(enDate, /(?:0?1)/);
         assert.doesNotMatch(enDate, /ago/);
         assert.notEqual(zhDate, enDate, "zh-CN 与 en-US 的本地化日期格式应有差异");
+        assert.notEqual(zhTwDate, enDate, "zh-TW 与 en-US 的本地化日期格式应有差异");
       } finally {
         setLang(prevLang);
         restore();
