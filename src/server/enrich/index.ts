@@ -685,7 +685,8 @@ export function enrichItem(
     title,
     summary,
     url,
-    urlKey: urlKey(url),
+    // urlKeySuffix 让「同一页面地址挂多条不同内容」的源（如变更流）不被 UNIQUE(url_key) 去重掉
+    urlKey: raw.urlKeySuffix ? urlKey(url) + "|" + raw.urlKeySuffix : urlKey(url),
     category,
     tags,
     expiresAt,

@@ -41,7 +41,9 @@ services:
     image: ghcr.io/flaresolverr/flaresolverr:latest
     profiles: ["cf"]
     restart: unless-stopped
-    mem_limit: 400m
+    # 400m 跑 Managed Challenge 会让 chromium tab crashed，FlareSolverr 随即无限重试，
+    # 堆出僵尸进程把磁盘 IO 打满。实测 1.5G 稳定，稳定态常驻约 600MB。
+    mem_limit: 1280m
     environment:
       LOG_LEVEL: info
       TZ: ${TZ:-Asia/Shanghai}

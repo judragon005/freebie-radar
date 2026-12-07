@@ -17,6 +17,15 @@ export type RawItem = {
   content?: string | null;
   /** 封面/缩略图 URL（可选，仅限合法 http(s) 地址） */
   imageUrl?: string | null;
+  /**
+   * 去重键后缀：让同一个页面地址上的多条不同内容各自拥有独立的 url_key。
+   *
+   * 有些「变更流」类 feed 的 <link> 是页面级地址 —— 同一 provider 的多条变更共用一个 URL
+   * （如 free-llm-intel 的 .../free-llm-intel#46-morph-labs 下挂着 4 个不同日期的变更）。
+   * 而 normalizeUrl() 会主动剥掉 #锚点，于是这些条目全被 UNIQUE(url_key) 去重到只剩第一条。
+   * 传了本字段后：url 保持原样（用户能正常点开），urlKey 追加 "|<suffix>" 以保证唯一。
+   */
+  urlKeySuffix?: string | null;
   raw?: unknown;
 };
 

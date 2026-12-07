@@ -20,6 +20,16 @@ type FeedSpec = {
   excludeTitleKeywords?: string[];
   /** 针对 itch.io sale RSS：仅保留 100% 免费（discountpercent=100 或 price=$0.00） */
   only100Off?: boolean;
+  /**
+   * 用 externalId 生成唯一条目 URL。
+   *
+   * 有些「变更流」类 feed 的 <link> 是按 provider 聚合的锚点地址，同一 provider 的多条变更
+   * 共用同一个 URL（如 free-llm-intel 的 #46-morph-labs 下挂着 4 个不同日期的变更）。
+   * items 表有 UNIQUE(url_key)，这类源会被去重到只剩第一条。
+   * 打开该开关后，条目的 urlKey 追加 "|<externalId>" 保证唯一，url 保持原样（用户仍能正常点开）。
+   * 注：不能靠 #锚点区分 —— normalizeUrl() 会主动剥掉 hash。
+   */
+  uniqueByExternalId?: boolean;
 };
 
 // processEntities: false —— Reddit 的 atom feed 里实体太多，默认的展开上限（1000）会直接抛错；
@@ -206,9 +216,11 @@ export const rssCollector: Collector = {
           const saleEnds = it.saleends ? parseDate(textOf(it.saleends)) : null;
           const fullPrice = textOf(it.fullPrice).trim();
 
+          const externalId = (it.guid ? textOf(it.guid) : "") || textOf(it.id) || link;
           items.push({
-            externalId: (it.guid ? textOf(it.guid) : "") || textOf(it.id) || link,
+            externalId,
             url: link,
+            urlKeySuffix: feed.uniqueByExternalId ? externalId : null,
             title: cleanT,
             summary: fullPrice && feed.only100Off ? `原价 ${fullPrice} 限时 100% 免费 · ${cleanS}`.slice(0, 400) : cleanS,
             author: textOf(it.author) || textOf(it["dc:creator"]) || null,

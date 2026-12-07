@@ -15,14 +15,27 @@ const USD_TO_CNY = 7.2;
 const FREE = /免费|白嫖|(?:^|[^\d.])0(?:\.0+)?\s*元|零元|[$¥￥]\s*0(?:\.0+)?(?![\d.])|限免|白送|白给|免单|不要钱|免费领|报名领|免费送|每天送|每日送|\bfree(?:bie)?\b/i;
 const FAKE_FREE = /\bfree\s+(?:shipping|delivery|returns?|pickup|update|cancellation)\b|免运费|免邮|包邮|免费更新|免费升级|免费取消|免费退改/gi;
 
+/**
+ * 金额数字：允许千分位逗号（$2,978 / ¥1,299）。
+ *
+ * 之前是 \d+(?:\.\d+)?，遇到 $1,998 只吃到 "1"，再被下游按「取最小值」选中，
+ * 于是 $1,998 变成 ¥7.2、$2,978 变成 ¥14.4 —— 所有带千分位的价格全错。
+ */
+const AMOUNT = "(\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?";
+
+/** 去掉千分位逗号后转数字。 */
+function toNumber(raw: string): number {
+  return Number(String(raw).replace(/,/g, ""));
+}
+
 /** 只有这几种表达才是「你要付的钱」，避免把「省 30 块」「200 元耳机怎么选」当成价格。 */
 const PATTERNS: { re: RegExp; currency: "CNY" | "USD" }[] = [
-  { re: /[¥￥]\s*(\d+(?:\.\d+)?)/g, currency: "CNY" },
-  { re: /(?:最低|仅需|只需|只要|低至|原价\s*)?\s*(\d+(?:\.\d+)?)\s*元\s*(?:起|购|入手|到手|拿下|带走)/g, currency: "CNY" },
-  { re: /(?:最低|仅需|只需|只要|低至)\s*(\d+(?:\.\d+)?)\s*元/g, currency: "CNY" },
-  { re: /(\d+(?:\.\d+)?)\s*元\s*[/每]\s*(?:月|年|季)/g, currency: "CNY" },
-  { re: /(\d+(?:\.\d+)?)\s*(?:美元|USD\b)/gi, currency: "USD" },
-  { re: /\$\s*(\d+(?:\.\d+)?)/g, currency: "USD" },
+  { re: new RegExp("[¥￥]\\s*(" + AMOUNT + ")", "g"), currency: "CNY" },
+  { re: new RegExp("(?:最低|仅需|只需|只要|低至|原价\\s*)?\\s*(" + AMOUNT + ")\\s*元\\s*(?:起|购|入手|到手|拿下|带走)", "g"), currency: "CNY" },
+  { re: new RegExp("(?:最低|仅需|只需|只要|低至)\\s*(" + AMOUNT + ")\\s*元", "g"), currency: "CNY" },
+  { re: new RegExp("(" + AMOUNT + ")\\s*元\\s*[/每]\\s*(?:月|年|季)", "g"), currency: "CNY" },
+  { re: new RegExp("(" + AMOUNT + ")\\s*(?:美元|USD\\b)", "gi"), currency: "USD" },
+  { re: new RegExp("\\$\\s*(" + AMOUNT + ")", "g"), currency: "USD" },
 ];
 
 /** 命中位置前面出现这些词，说明这个数字不是售价。 */
@@ -33,7 +46,7 @@ function contextIsNegative(text: string, index: number): boolean {
   if (NEGATIVE.test(before)) return true;
   const beforeEnglish = text.slice(Math.max(0, index - 36), index);
   return /(?:original(?:\s+price)?|normally|worth|valued\s+at|(?:retail|regular)(?:\s+price)?|value\s*(?:of|:)?)\s*$/i.test(beforeEnglish) ||
-    /^(?:[$￥¥]\s*)?\d+(?:\.\d+)?\s*(?:美元|USD)?\s*(?:价值|\bvalue\b|\bworth\b)/i.test(text.slice(index, index + 60));
+    /^(?:[$￥¥]\s*)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:美元|USD)?\s*(?:价值|\bvalue\b|\bworth\b)/i.test(text.slice(index, index + 60));
 }
 
 export function extractPrice(title: string, summary?: string | null): PriceInfo {
@@ -50,7 +63,8 @@ export function extractPrice(title: string, summary?: string | null): PriceInfo 
     re.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = re.exec(priceText))) {
-      const raw = Number(m[1]);
+      // 千分位逗号必须在 Number() 之前去掉，否则 "1,299" → NaN
+      const raw = toNumber(m[1] ?? "");
       if (!Number.isFinite(raw) || raw <= 0 || raw > 1_000_000) continue;
       if (contextIsNegative(priceText, m.index)) continue;
       const cny = currency === "USD" ? raw * USD_TO_CNY : raw;

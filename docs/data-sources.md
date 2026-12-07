@@ -422,3 +422,12 @@ SELECT id, enabled, config FROM sources WHERE id = '…';
 | `goods` | 35 条全 `goods`（生活羊毛/实物）—— 采用 |
 
 另一个已知偏差（未在本次范围内修）：这 35 条 `kind` 判成 `freebie=34 / deal=1`，但它们是"30 元 20 盒牛奶"这类好价，理想应为 `deal`。属于既有 kind 规则对「N 元」的判定精度问题。
+
+## 变更流类源（2026-12-06）
+
+`rss-llm-intel`（LLM 情报 · 额度变更流）订阅 `free-llm-intel` 的变更流，报的是官方定价页/限速文档**当天改了什么**，补 `models.dev`、`openrouter-free` 这类静态目录在全量同步间隔内看不到变化的盲区。两条设计约束：
+
+- **`uniqueByExternalId`**：这类 feed 的 `<link>` 是按 provider 聚合的页面地址（只有 `#锚点` 不同），而 `normalizeUrl()` 会剥掉 hash，n 条变更会撞上 `UNIQUE(url_key)` 只剩 1 条。开这个开关后 `urlKey = urlKey(url) + "|" + externalId`，`url` 保持原样可点；只有显式开启的 feed 走这条路。
+- **`kindHint: info`**：它报的是「额度变了」而不是「有个东西能领」。默认按资讯走，真该算福利的（新增免费层模型、送额度）由 AI 审核升回 `freebie`；缩水通告由 `REVOKED_FREE`（含「免费档不再含」「免费额度缩水/收紧/减少」）在规则侧就挡掉。
+
+量与留存：该 feed 全量约 100 条、**每天新增 1–3 条**；条目走全局留存默认值（普通 60 天 / 收藏 180 天），对库和推送无压力。

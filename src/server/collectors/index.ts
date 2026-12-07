@@ -66,6 +66,35 @@ export const SEEDS: SourceSeed[] = [
   // === AI / 云 / 开发者福利 ===
   { id: "openrouter-free", name: "OpenRouter · 新免费大模型", kind: "openrouter", enabled: true, intervalSec: 3600, config: { maxAgeDays: 14 } },
   {
+    // 官方定价页/限速文档的「变更流」，只报变化不报全量目录。
+    // 补的是 models.dev / OpenRouter 这类静态目录的盲区：额度规则改了、免费档缩水了，
+    // 静态目录要等下一次全量同步才反映，而这条源是当天就有的自然语言结论。
+    // 实测 2026-12-06：60 条解析，keep 57（95%），contentSignals.claim 命中 46（77%），NOISE_TITLE 0 条。
+    id: "rss-llm-intel",
+    name: "LLM 情报 · 额度变更流",
+    kind: "rss",
+    enabled: true,
+    intervalSec: 3600,
+    config: {
+      // 这条源报的是「额度变了」，不是「有个东西你能领」。默认按资讯走：
+      // 真该算福利的（新增免费层模型、送额度）由 AI 审核升回 freebie，
+      // 缩水通告（免费档不再含某项）则在规则侧就落不到真福利频道里。
+      kindHint: "info",
+      categoryHint: "ai",
+      feeds: [
+        {
+          id: "llm-intel",
+          url: "https://free-llm-intel.aishort.top/feeds/llm-intel-changes.xml",
+          limit: 30,
+          categoryHint: "ai",
+          // feed 的 <link> 是按 provider 聚合的锚点，同 provider 多条变更共用同一 URL，
+          // 不开这个会被 UNIQUE(url_key) 去重到只剩 1 条（实测 30 条只剩 1 条）
+          uniqueByExternalId: true,
+        },
+      ],
+    },
+  },
+  {
     id: "rss-nodeseek",
     name: "NodeSeek · 福利情报",
     kind: "rss",

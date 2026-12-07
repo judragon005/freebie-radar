@@ -1,0 +1,49 @@
+name: Release
+
+# tag 一推就建 Release：正文由 scripts/release-notes.mjs 生成（官方骨架 + CHANGELOG 中文分节
+# + 贡献者归属），不再手写。手动补旧版本可以本地跑脚本再 gh release edit。
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  notes:
+    if: github.repository == 'ZiChuanLan/freebie-radar'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # 生成器要读全量历史才能判「首次贡献」，浅克隆会把所有人都算成新人
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 生成发版日志
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/release-notes.mjs --tag "$GITHUB_REF_NAME" --out "$RUNNER_TEMP/notes.md"
+
+      - name: 建或更新 Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="$GITHUB_REF_NAME"
+          NOTES="$RUNNER_TEMP/notes.md"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file "$NOTES"
+            echo "已更新既有 Release：$TAG" >> "$GITHUB_STEP_SUMMARY"
+          else
+            gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$NOTES"
+            echo "已创建 Release：$TAG" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          cat "$NOTES" >> "$GITHUB_STEP_SUMMARY"

@@ -374,3 +374,41 @@ for (const title of ["账号已无法登录，求助怎么找回"]) {
     assert.notEqual(enforceFreebieEvidence("freebie", "free", title, "ai", {}).kind, "info");
   });
 }
+
+// 「1908元的年费会员还能不能当主力」这类标价会员测评文：规则曾靠标题里的「会员」+ 正文里的「11月19日」
+// 拼出「发放 19 日会员」，把整篇崩服报道钉成免费福利并拿到 75 分。
+const { readEvidence } = await import("../src/server/enrich/classify.ts");
+
+test("权益对象与时效必须挨着出现，跨句不算", () => {
+  assert.equal(readEvidence({ title: "Kimi今年崩了好几回，1908元的年费会员还能不能当主力", summary: "这是11月19日晚上很多人的经历。" }).entitlement, false);
+  assert.equal(readEvidence({ title: "会员 7 天 × 3", summary: "" }).entitlement, true);
+});
+
+test("标价会员测评文不进真福利", () => {
+  const titles = [
+    "Kimi今年崩了好几回，1908元的年费会员还能不能当主力",
+    "Kimi 年费 1908 元，订阅性价比分析",
+  ];
+  for (const [i, title] of titles.entries()) {
+    const item = {
+      externalId: "priced-membership-" + i,
+      url: "https://post.smzdm.com/p/priced-membership-" + i,
+      title,
+      summary: "这是11月19日晚上很多人的经历。官网打不开，接口一直报错，有人拿它整理材料写到一半页面卡死。",
+    };
+    assert.notEqual(enrichItem(item, "rss-smzdm")!.kind, "freebie", title);
+  }
+});
+
+test("真在发权益/额度的仍是福利", () => {
+  const samples = [
+    ["免费领取 3 个月 Gemini Pro", "注册即送，附领取链接"],
+    ["会员 7 天×3，评论区领取", ""],
+    ["GLM 4.6 免费额度，注册领 100 万 tokens", ""],
+    ["送 100 元会员券，先到先得", ""],
+  ] as const;
+  for (const [i, [title, summary]] of samples.entries()) {
+    const item = { externalId: "entitlement-ok-" + i, url: "https://example.com/e/" + i, title, summary };
+    assert.equal(enrichItem(item, "rss-ithome")!.kind, "freebie", title);
+  }
+});

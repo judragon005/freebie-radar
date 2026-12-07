@@ -4,8 +4,19 @@ import { decodeEntities } from "./enrich/normalize.ts";
 export type FlareResult = { status: number; body: string; url: string };
 
 const SESSION = "radar";
-/** 空闲 90 秒后自动销毁 FlareSolverr 浏览器实例，避免 Chromium 长期常驻吃掉 300MB+ 内存 */
-const SESSION_IDLE_MS = 90_000;
+/**
+ * 空闲 15 分钟后才销毁 FlareSolverr 浏览器实例。
+ *
+ * session 复用是这条链路的命门：冷启动一次要付 19-33 秒 CF 挑战，
+ * 复用同一 session 之后每次只要 0.6-1 秒。原先设 90 秒，而 linux.do
+ * 福利羊毛源是 60 秒一轮，每次抓取都刚好赶上 session 已销毁 —— 等于
+ * 永远在冷启动，5 个源每轮要 165 秒，在 4 核小机上把磁盘 IO 打满
+ * （PSI io 78%）、load 冲到 15，连 SSH 都连不进去。
+ *
+ * 代价是一个 Chromium 常驻约 600MB，内存紧张的机器请同步调大
+ * flaresolverr 容器的 mem_limit。
+ */
+const SESSION_IDLE_MS = 900_000;
 
 function endpointOf(base: string): string {
   return /\/v\d+$/.test(base) ? base : base.replace(/\/+$/, "") + "/v1";

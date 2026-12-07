@@ -35,6 +35,7 @@ export default defineConfig({
           { text: "交给 AI 一键部署", link: "/ai-deploy" },
           { text: "公网部署与安全边界", link: "/security" },
           { text: "公开站：登录与个人隔离", link: "/accounts" },
+          { text: "发版与更新日志", link: "/release" },
         ],
       },
       {

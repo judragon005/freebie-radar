@@ -46,6 +46,22 @@ const SELF_PROMO = /开发者自荐|自荐|自制|自研|个人项目|独立开�
 const ENTITLEMENT_OBJECT = /会员|VIP|年卡|月卡|季卡|天卡|兑换码|兑换券|激活码|体验券|礼品卡|充值卡/i;
 /** 时效或数量：7天、×3、1个月、12个月。只提「会员」没有时效，不算在发权益。 */
 const ENTITLEMENT_SHAPE = /\d+\s*(?:天|日|个?月|年)\s*(?:[×xX*]\s*\d+)?|\d+\s*[×xX*]\s*\d+/;
+/**
+ * 权益对象与时效必须挨着出现。分开匹配会跨句拼出假权益：
+ * 「1908元的年费会员还能不能当主力」里的「会员」配上正文「11月19日」里的「19日」，
+ * 就成了「发放 19 日会员」，整篇测评文因此被钉成免费福利。
+ */
+function entitlementNearby(text: string): boolean {
+  // 先抹掉日历日期：「11月19日」里的「11月」不是「为期一个月」的权益时效
+  const shape = new RegExp(ENTITLEMENT_SHAPE.source, "g");
+  const plain = text.replace(/\d{1,4}\s*年\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*[日号])?|\d{1,2}\s*月\s*\d{1,2}\s*[日号]/g, " ");
+  const hits = plain.matchAll(shape);
+  for (const m of hits) {
+    const at = m.index ?? 0;
+    if (ENTITLEMENT_OBJECT.test(plain.slice(Math.max(0, at - 24), at + m[0].length + 24))) return true;
+  }
+  return false;
+}
 /** 权益类报道（涨价/停运/资费）：讲的是变化，不是发放。 */
 const ENTITLEMENT_REPORT = /涨价|降价|资费|订阅费|下架|停运|关停|不再提供|取消会员|收费/i;
 
@@ -57,6 +73,9 @@ const GIVEAWAY = /赠送|送出|发放|抽奖|白给|免费送|来送\s*(?:一|�
 
 /** 交易语境：有价格或买卖动作，用来把「下单赠送」和「免费公开」分开。 */
 const TRANSACTION = /下单|购买|入手|抢购|年付|月付|季付|拼车|合租|明盘|出鸡|转让|出售|\d\s*(?:\/|每)\s*(?:月|年|季)/i;
+/** 订阅/会员标价：「1908元的年费会员」「订阅 99 元/月」是真要掏钱，不是白拿。 */
+const SUBSCRIPTION_PRICE =
+  /(?:年费|年卡|月费|月卡|季费|季卡|订阅|套餐|包年|包月)[^。，,；;]{0,8}\d+(?:\.\d+)?\s*(?:元|块)|\d+(?:\.\d+)?\s*(?:元|块)[^。，,；;]{0,8}(?:年费|年卡|月费|月卡|季费|季卡|订阅|套餐|包年|包月)/i;
 
 export function hasRepoUrl(url: string | null | undefined): boolean {
   if (!url) return false;
@@ -100,6 +119,7 @@ export function readEvidence(ctx: KindContext): Evidence {
     (typeof ctx.price === "number" && ctx.price > 0) ||
     // 只认带货币符号/外币单位的价格：「100 元到账」「16 元券」是福利金额，不是售价
     /[\$¥￥]\s*\d|\d+\s*(?:港币|美元|刀)\b|\d\s*(?:\/|每)\s*(?:月|年|季)/i.test(text) ||
+    SUBSCRIPTION_PRICE.test(text) ||
     TRANSACTION.test(text);
   const paid = purchase || (priceish && !receiving);
 
@@ -109,8 +129,7 @@ export function readEvidence(ctx: KindContext): Evidence {
     hasCodes: (ctx.codeCount ?? 0) > 0,
     entitlement:
       !ENTITLEMENT_REPORT.test(ctx.title) &&
-      ENTITLEMENT_OBJECT.test(text) &&
-      ENTITLEMENT_SHAPE.test(text),
+      entitlementNearby(text),
     // 项目证据：仓库 URL / 开源类分类 / 正文提到开源源码 / 开发者自荐文体
     project: hasRepoUrl(ctx.url) || ctx.category === "opensource" || signals.repository || SELF_PROMO.test(text),
     paid,

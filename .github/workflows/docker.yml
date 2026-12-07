@@ -48,6 +48,10 @@ jobs:
             echo "::notice::未配置 DOCKERHUB_USERNAME / DOCKERHUB_TOKEN，跳过镜像发布"
           fi
 
+      # arm64 主机（Oracle A1、树莓派、Apple Silicon 上的 Docker）也能直接拉官方镜像
+      - uses: docker/setup-qemu-action@v3
+        if: steps.guard.outputs.ok == 'true'
+
       - uses: docker/setup-buildx-action@v3
         if: steps.guard.outputs.ok == 'true'
 
@@ -78,6 +82,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
