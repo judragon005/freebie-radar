@@ -24,13 +24,14 @@ import { EN_USERPUSH } from "./i18n/en/userpush.ts";
 import { EN_EXTERNAL } from "./i18n/en/external.ts";
 import { EN_ADMIN } from "./i18n/en/admin.ts";
 import { EN_MISC } from "./i18n/en/misc.ts";
+import { ZH_TW_TAXONOMY } from "./i18n/zh-TW/taxonomy.ts";
+import { ZH_TW_CORE } from "./i18n/zh-TW/core.ts";
+import { ZH_TW_APP } from "./i18n/zh-TW/app.ts";
+import { ZH_TW_ITEMVIEW } from "./i18n/zh-TW/itemview.ts";
+import { ZH_TW_MISC } from "./i18n/zh-TW/misc.ts";
+import { LANGS, type Lang } from "./i18n/langs.ts";
 
-export type Lang = "zh" | "en";
-
-export const LANGS: { key: Lang; label: string; short: string }[] = [
-  { key: "zh", label: "简体中文", short: "中" },
-  { key: "en", label: "English", short: "EN" },
-];
+export { LANGS, type Lang };
 
 const STORAGE_KEY = "radar.lang";
 
@@ -48,8 +49,16 @@ const EN: Record<string, string> = {
   ...EN_EXTERNAL,
 };
 
+const ZH_TW: Record<string, string> = {
+  ...ZH_TW_TAXONOMY,
+  ...ZH_TW_CORE,
+  ...ZH_TW_MISC,
+  ...ZH_TW_ITEMVIEW,
+  ...ZH_TW_APP,
+};
+
 function isLang(value: unknown): value is Lang {
-  return value === "zh" || value === "en";
+  return value === "zh" || value === "zh-TW" || value === "en";
 }
 
 function detectLang(): Lang {
@@ -63,6 +72,14 @@ function detectLang(): Lang {
     const saved = window.localStorage.getItem(STORAGE_KEY);
     if (isLang(saved)) return saved;
     const nav = (window.navigator.language || "").toLowerCase();
+    if (
+      nav.startsWith("zh-tw") ||
+      nav.startsWith("zh-hk") ||
+      nav.startsWith("zh-mo") ||
+      nav.startsWith("zh-hant")
+    ) {
+      return "zh-TW";
+    }
     if (nav.startsWith("zh")) return "zh";
     // 非中文浏览器默认英文；中文用户首次访问不会被翻转
     if (nav.length > 0) return "en";
@@ -79,13 +96,15 @@ export function getLang(): Lang {
 }
 
 export function dateLocale(): string {
-  return lang === "en" ? "en-US" : "zh-CN";
+  if (lang === "en") return "en-US";
+  if (lang === "zh-TW") return "zh-TW";
+  return "zh-CN";
 }
 
 /** 把当前语言同步到 <html lang>，供 CSS/无障碍/浏览器翻译使用。 */
 export function applyDocumentLang(): void {
   if (typeof document === "undefined") return;
-  document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
+  document.documentElement.lang = lang === "en" ? "en" : lang === "zh-TW" ? "zh-TW" : "zh-CN";
 }
 
 /** 切换语言：写 localStorage 后整页重载，保证模块级常量也按新语言求值。 */
@@ -113,15 +132,17 @@ function interpolate(template: string, params?: Record<string, string | number>)
 
 const warned = new Set<string>();
 
-/** 翻译一条中文文案。参数用 `{name}` 占位，中英两侧都做替换。 */
+/** 翻译一条中文文案。参数用 `{name}` 占位，各语系均做替换。 */
 export function t(zh: string, params?: Record<string, string | number>): string {
   if (lang === "zh") return interpolate(zh, params);
-  const hit = EN[zh];
+  const dict = lang === "zh-TW" ? ZH_TW : EN;
+  const hit = dict[zh];
   if (hit == null) {
     const dev = (import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV;
-    if (dev && !warned.has(zh)) {
-      warned.add(zh);
-      console.warn("[i18n] 缺少英文词条:", zh);
+    const warnKey = `${lang}:${zh}`;
+    if (dev && !warned.has(warnKey)) {
+      warned.add(warnKey);
+      console.warn(`[i18n] 缺少 ${lang} 词条:`, zh);
     }
     return interpolate(zh, params);
   }
