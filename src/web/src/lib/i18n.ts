@@ -78,7 +78,11 @@ function detectLang(): Lang {
   try {
     const fromUrl = new URLSearchParams(window.location.search).get("lang");
     if (isLang(fromUrl)) {
-      window.localStorage.setItem(STORAGE_KEY, fromUrl);
+      try {
+        window.localStorage.setItem(STORAGE_KEY, fromUrl);
+      } catch {
+        /* 忽略寫入失敗，仍套用 URL 指定語系 */
+      }
       return fromUrl;
     }
     const saved = window.localStorage.getItem(STORAGE_KEY);

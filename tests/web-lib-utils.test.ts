@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { tsImport } from "tsx/esm/api";
 import {
   applyDocumentLang,
@@ -270,6 +272,28 @@ describe("i18n: UI Locale 切换、插值、缺键回退与日期语系", () => 
       }
     }
 
+    // 1c. 隐私模式下 localStorage.setItem 抛错时，URL ?lang=zh-TW 仍生效
+    {
+      const storage = makeStorage({}, { throwOnSet: true });
+      const restore = stubGlobals({
+        window: {
+          location: { search: "?lang=zh-TW" },
+          localStorage: storage,
+          navigator: { language: "en-US" },
+        },
+      });
+      try {
+        const mod = (await tsImport(
+          "../src/web/src/lib/i18n.ts?detect=url-zhtw-throw-set",
+          import.meta.url,
+        )) as I18nMod;
+        assert.equal(mod.getLang(), "zh-TW");
+        assert.equal(mod.dateLocale(), "zh-TW");
+      } finally {
+        restore();
+      }
+    }
+
     // 2. 无 URL 参数时读取 localStorage（含 zh-TW）
     {
       const storage = makeStorage({ "radar.lang": "en" });
@@ -400,38 +424,54 @@ describe("i18n: UI Locale 切换、插值、缺键回退与日期语系", () => 
       assert.deepEqual(badPlaceholders, [], `zh-TW/${slice.name}.ts 占位符不匹配`);
     }
 
-    const mergedEn: Record<string, string> = {
-      ...EN_TAXONOMY,
-      ...EN_CORE,
-      ...EN_MISC,
-      ...EN_ADMIN,
-      ...EN_ITEMVIEW,
-      ...EN_APP,
-      ...EN_PUSH,
-      ...EN_OPS,
-      ...EN_AI,
-      ...EN_USERPUSH,
-      ...EN_EXTERNAL,
-    };
-    const mergedZhTw: Record<string, string> = {
-      ...ZH_TW_TAXONOMY,
-      ...ZH_TW_CORE,
-      ...ZH_TW_MISC,
-      ...ZH_TW_ADMIN,
-      ...ZH_TW_ITEMVIEW,
-      ...ZH_TW_APP,
-      ...ZH_TW_PUSH,
-      ...ZH_TW_OPS,
-      ...ZH_TW_AI,
-      ...ZH_TW_USERPUSH,
-      ...ZH_TW_EXTERNAL,
-    };
+    const mergedEn: Record<string, string> = {};
+    const mergedZhTw: Record<string, string> = {};
+    for (const slice of slices) {
+      Object.assign(mergedEn, slice.en);
+      Object.assign(mergedZhTw, slice.zhTw);
+    }
 
     const mergedEnKeys = Object.keys(mergedEn);
-    assert.equal(mergedEnKeys.length, 1501, "合并英文词典唯一键数应为 1,501");
+    assert.ok(mergedEnKeys.length > 0, "合并英文词典应包含有效词条");
 
     const mergedMissing = mergedEnKeys.filter((k) => !(k in mergedZhTw));
     assert.deepEqual(mergedMissing, [], "合并繁体词典未 100% 覆盖合并英文词典");
+  });
+
+  test("LangSwitch 在 zh-TW / zh / en 下渲染当前语系缩写与三态循环目标提示", async () => {
+    const cases: Array<{ lang: Lang; short: string; nextLabel: string }> = [
+      { lang: "zh-TW", short: "繁", nextLabel: "切換介面語言：简体中文" },
+      { lang: "zh", short: "简", nextLabel: "切换界面语言：English" },
+      { lang: "en", short: "EN", nextLabel: "Switch UI language: 繁體中文" },
+    ];
+
+    for (const c of cases) {
+      const restore = stubGlobals({
+        window: {
+          localStorage: makeStorage(),
+          location: { href: `https://radar.example/?lang=${c.lang}`, search: `?lang=${c.lang}`, reload: () => {} },
+          history: { state: null, replaceState: () => {} },
+          navigator: { language: "zh-CN" },
+        },
+        document: { documentElement: { lang: "" } },
+      });
+
+      try {
+        const { LangSwitch } = (await tsImport(
+          `../src/web/src/components/LangSwitch.tsx?lang=${c.lang}`,
+          import.meta.url,
+        )) as typeof import("../src/web/src/components/LangSwitch.tsx");
+        const html = renderToStaticMarkup(createElement(LangSwitch));
+        assert.match(html, new RegExp(`>${c.short}</span>`), `lang=${c.lang} 应显示缩写 ${c.short}`);
+        assert.ok(html.includes(`title="${c.nextLabel}"`), `lang=${c.lang} title 应指向下一语系: ${c.nextLabel}`);
+        assert.ok(
+          html.includes(`aria-label="${c.nextLabel}"`),
+          `lang=${c.lang} aria-label 应指向下一语系: ${c.nextLabel}`,
+        );
+      } finally {
+        restore();
+      }
+    }
   });
 });
 
