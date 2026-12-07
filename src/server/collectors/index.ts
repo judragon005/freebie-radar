@@ -39,6 +39,7 @@ import { cookieIngestCollector } from "./cookie.ts";
 import { ngaCollector } from "./nga.ts";
 import { biliCollector } from "./bili.ts";
 import { weiboCollector } from "./weibo.ts";
+import { CUSTOM_COLLECTORS, CUSTOM_SEEDS } from "../custom/sources.ts";
 import type { Collector, RawItem, SourceSeed } from "./types.ts";
 import { getSourceHints, getManualClassification } from "../source-settings.ts";
 export { getSourceHints } from "../source-settings.ts";
@@ -46,7 +47,7 @@ export { getSourceHints } from "../source-settings.ts";
 export const COLLECTORS: Collector[] = [
   mockCollector, linuxdoCollector, v2exCollector, githubCollector, rssCollector, telegramCollector,
   gamerpowerCollector, epicCollector, gogCollector, steamCollector, cheapsharkCollector, bskyCollector, openrouterCollector, cctvCollector, cookieIngestCollector,
-  ngaCollector, biliCollector, weiboCollector,
+  ngaCollector, biliCollector, weiboCollector, ...CUSTOM_COLLECTORS,
 ];
 const BY_KIND = new Map(COLLECTORS.map((c) => [c.kind, c]));
 
@@ -472,7 +473,7 @@ type SourceRow = {
   cursor: string | null;
 };
 
-export function ensureSources(seeds: SourceSeed[] = SEEDS): void {
+export function ensureSources(seeds: SourceSeed[] = [...SEEDS, ...CUSTOM_SEEDS]): void {
   const now = new Date().toISOString();
   for (const s of seeds) {
     run(
@@ -955,6 +956,7 @@ export async function runAll(
 }
 
 export const BUILTIN_SOURCE_IDS = new Set(SEEDS.map((s) => s.id));
+export const MANAGED_SOURCE_IDS = new Set([...BUILTIN_SOURCE_IDS, ...CUSTOM_SEEDS.map((s) => s.id)]);
 
 export function addCustomRssSource(input: {
   id?: string;
@@ -969,7 +971,7 @@ export function addCustomRssSource(input: {
   validateEgressUrl(cleanUrl);
   const slug = (input.id || input.name).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 32);
   let id = slug.startsWith("rss-") ? slug : "rss-" + (slug || Date.now());
-  if (BUILTIN_SOURCE_IDS.has(id)) id = `${id.slice(0, 24)}-custom-${Date.now().toString(36)}`;
+  if (MANAGED_SOURCE_IDS.has(id)) id = `${id.slice(0, 24)}-custom-${Date.now().toString(36)}`;
   const feedId = id.replace(/^rss-/, "");
   const feed: Record<string, unknown> = { id: feedId, url: cleanUrl, limit: 30 };
   if (input.categoryHint?.trim()) feed.categoryHint = input.categoryHint.trim();
@@ -991,7 +993,7 @@ export function addCustomRssSource(input: {
 }
 
 export function deleteCustomSource(id: string): { ok: true } | { ok: false; error: string } {
-  if (BUILTIN_SOURCE_IDS.has(id)) {
+  if (MANAGED_SOURCE_IDS.has(id)) {
     return { ok: false, error: "内置预设源不可删除，如需停用请直接关闭开关" };
   }
   const existing = get<{ id: string }>("SELECT id FROM sources WHERE id = ?", id);
