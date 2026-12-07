@@ -305,13 +305,14 @@ test("45s 总体截止时间透传：SearchGal 多入口串行重试超时立即
         query: "deadline-check",
         providerIds: ["searchgal", "mock-ext"],
         skipCache: true,
-        deadlineMs: 1_200,
+        // 1500ms 使 curl --max-time Math.round(1500/1000)=2s (2000ms) > 1500ms，確保總 AbortSignal 必先於單次 curl 超時觸發
+        deadlineMs: 1_500,
       },
       (ev) => { events.push(ev); },
     );
     const elapsed = Date.now() - started;
 
-    assert.ok(elapsed < 4000, `总体截止时间 1200ms 应迅速收敛，实际耗时 ${elapsed}ms`);
+    assert.ok(elapsed < 4000, `总体截止时间 1500ms 应迅速收敛，实际耗时 ${elapsed}ms`);
     assert.ok(hitPaths.includes("/sg-1/gal"), "应先尝试第 1 个入口");
     assert.ok(hitPaths.includes("/sg-2/gal"), "第 1 个入口失败后应切到第 2 个入口");
     assert.equal(hitPaths.includes("/sg-3/gal"), false, "总体截止时间到期后不得再尝试第 3 个入口");
